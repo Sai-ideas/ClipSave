@@ -161,6 +161,18 @@ public final class PinbaoRegression extends Instrumentation {
             await(() -> onMain(() -> find(videoCard, view -> view instanceof android.webkit.WebView) == null
                     && described(videoCard, "播放 YouTube").isShown()), "stopping restores the same card");
 
+            onMain(() -> action(ui, "拼報").performClick());
+            await(() -> onMain(() -> ui.canAct() && named(root(ui), mediaDraft.title()) != null), "video Pinbao shelf");
+            onMain(() -> button((View) named(root(ui), mediaDraft.title()).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> ui.canAct() && described(root(ui), "播放 YouTube") != null), "Pinbao inline video");
+            onMain(() -> described(root(ui), "播放 YouTube").performClick());
+            await(() -> onMain(() -> button(root(ui), "停止") != null
+                    && find(root(ui), view -> view instanceof android.webkit.WebView) != null), "Pinbao inline player starts");
+            View pinbaoPlayer = onMain(() -> find(root(ui), view -> view instanceof android.webkit.WebView));
+            onMain(() -> action(ui, "剪輯").performClick());
+            await(() -> onMain(() -> !pinbaoPlayer.isAttachedToWindow()
+                    && ui.canAct() && action(ui, "新增文字") != null), "leaving Pinbao detaches its player");
+
             AtomicReference<String> opened = new AtomicReference<>();
             ActivityMonitor browser = new ActivityMonitor() {
                 @Override public ActivityResult onStartActivity(Intent intent) {
@@ -173,23 +185,16 @@ public final class PinbaoRegression extends Instrumentation {
             try {
                 onMain(() -> described((View) named(root(ui), page.content()).getParent(), "開啟連結").performClick());
                 await(() -> primary.equals(opened.get()), "toolbar opens the separately stored URL");
+                View refreshedPage = onMain(() -> (View) named(root(ui), page.content()).getParent());
+                runOnMainSync(() -> refreshedPage.requestRectangleOnScreen(new android.graphics.Rect(
+                        0, 0, refreshedPage.getWidth(), refreshedPage.getHeight()), true));
+                await(() -> onMain(() -> button(refreshedPage, "開啟內文連結") != null), "body preview is restored");
                 onMain(() -> button((View) named(root(ui), page.content()).getParent(), "開啟內文連結").performClick());
                 await(() -> unreachable.equals(opened.get()), "preview opens the URL from the body");
             } finally {
                 removeMonitor(browser);
             }
 
-            onMain(() -> action(ui, "拼報").performClick());
-            await(() -> onMain(() -> ui.canAct() && named(root(ui), mediaDraft.title()) != null), "video Pinbao shelf");
-            onMain(() -> button((View) named(root(ui), mediaDraft.title()).getParent(), "開啟").performClick());
-            await(() -> onMain(() -> ui.canAct() && described(root(ui), "播放 YouTube") != null), "Pinbao inline video");
-            onMain(() -> described(root(ui), "播放 YouTube").performClick());
-            await(() -> onMain(() -> button(root(ui), "停止") != null
-                    && find(root(ui), view -> view instanceof android.webkit.WebView) != null), "Pinbao inline player starts");
-            View pinbaoPlayer = onMain(() -> find(root(ui), view -> view instanceof android.webkit.WebView));
-            onMain(() -> action(ui, "剪輯").performClick());
-            await(() -> onMain(() -> !pinbaoPlayer.isAttachedToWindow()
-                    && ui.canAct() && action(ui, "新增文字") != null), "leaving Pinbao detaches its player");
         } finally {
             if (screen != null) {
                 MainActivity ui = screen;
