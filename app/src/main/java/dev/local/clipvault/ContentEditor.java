@@ -16,12 +16,15 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 
+import java.util.Collections;
+import java.util.Map;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import java.util.Collections;
 
 final class ContentEditor {
+    record InlineImages(Map<String, Vault.ImageRef> references, boolean sensitive) {}
+
     final LinearLayout body;
     final EditText input;
     private final MainActivity activity;
@@ -34,6 +37,8 @@ final class ContentEditor {
     private Supplier<String> readingSource;
     private AlertDialog dialog;
     private boolean startReading;
+    private boolean sensitive;
+    private Supplier<InlineImages> images = () -> new InlineImages(Collections.emptyMap(), false);
 
     ContentEditor(MainActivity activity, String hint, String original, int limit, boolean multiline) {
         this.activity = activity;
@@ -50,6 +55,12 @@ final class ContentEditor {
         content.addView(input, new FrameLayout.LayoutParams(-1, multiline ? -1 : -2));
         body.addView(content, new LinearLayout.LayoutParams(-1, multiline ? 0 : -2, multiline ? 1 : 0));
     }
+
+    void inlineImages(Map<String, Vault.ImageRef> images) {
+        this.images = () -> new InlineImages(images, false);
+    }
+
+    void inlineImages(Supplier<InlineImages> images) { this.images = images; }
 
     void enableReading(Supplier<String> source, boolean initiallyReading) {
         readingSource = source;
@@ -154,8 +165,11 @@ final class ContentEditor {
                 }
                 complete.accept(true);
             });
-            content.addView(preview, new FrameLayout.LayoutParams(-1, -1));
-            preview.render(source, Collections.emptyMap(), position -> editable);
+            content.addView(preview.container(), new FrameLayout.LayoutParams(-1, -1));
+            InlineImages localImages = images.get();
+            if (localImages.sensitive()) activity.protectDialog(dialog);
+            preview.render(source, () -> activity.previewImages(Article.keepImages(source, localImages.references())),
+                    position -> editable, sensitive || localImages.sensitive());
         } else if (!reading) {
             closePreview();
         }
@@ -178,7 +192,7 @@ final class ContentEditor {
 
     private void closePreview() {
         if (preview == null) return;
-        content.removeView(preview);
+        content.removeView(preview.container());
         preview.destroy();
         preview = null;
     }
@@ -215,9 +229,10 @@ final class ContentEditor {
 
     void show(String title, boolean fullscreen, BooleanSupplier sensitive,
               BooleanSupplier hasAlternativeContent, Consumer<String> save) {
+        this.sensitive = sensitive.getAsBoolean();
         dialog = activity.show(new AlertDialog.Builder(activity).setTitle(title)
                 .setView(fullscreen ? fillHeight(body) : body).setNegativeButton("取消", null)
-                .setPositiveButton("儲存", null), sensitive.getAsBoolean(), this::closePreview);
+                .setPositiveButton("儲存", null), this.sensitive, this::closePreview);
         boolean markdown = readingSource != null;
         Runnable commit = () -> {
             if (!activity.canAct()) return;

@@ -6,6 +6,7 @@ import org.commonmark.ext.autolink.AutolinkExtension;
 import org.commonmark.node.Image;
 import org.commonmark.node.Link;
 import org.commonmark.node.Node;
+import org.commonmark.node.Paragraph;
 import org.commonmark.node.SourceSpan;
 import org.commonmark.node.Text;
 import org.commonmark.parser.IncludeSourceSpans;
@@ -17,14 +18,16 @@ import org.nibor.autolink.LinkType;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
+import java.util.Map;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -54,7 +57,7 @@ final class Article {
             BlockRange range = rangeAt(position);
             if (range == null) return draft;
             Draft.Block block = draft.blocks().get(range.index());
-            String content = block.kind() == Draft.Block.Kind.CHECKLIST
+            String content = block.listStyle() == Checklist.Style.TASKS
                     ? formatText(block, true) : block.content();
             String changed = MarkdownPreview.updateTask(content, position - range.start(), checked);
             if (content.equals(changed)) return draft;
@@ -82,7 +85,7 @@ final class Article {
 
     private static String render(Draft draft, Consumer<BlockRange> taskRange) {
         StringBuilder result = new StringBuilder("# ").append(escapeLiteral(draft.title()));
-        HashMap<String, String> names = imageNames(draft);
+        Map<String, String> names = imageNames(draft);
         for (int index = 0; index < draft.blocks().size(); index++) {
             Draft.Block block = draft.blocks().get(index);
             result.append("\n\n");
@@ -91,7 +94,7 @@ final class Article {
             } else {
                 int start = result.length();
                 result.append(formatText(block, true));
-                if (taskRange != null && (block.kind() == Draft.Block.Kind.CHECKLIST
+                if (taskRange != null && (block.listStyle() == Checklist.Style.TASKS
                         || (block.kind() == Draft.Block.Kind.TEXT && block.format().markdown(block.content())))) {
                     taskRange.accept(new BlockRange(index, start, result.length()));
                 }
@@ -102,6 +105,40 @@ final class Article {
 
     static String exportMarkdown(Draft draft) {
         return linkProse(render(draft));
+    }
+
+    record Copied(String body, Map<String, Vault.ImageRef> images) {}
+
+    static Copied copy(Draft draft) {
+        Map<String, String> names = imageNames(draft);
+        Map<String, Vault.ImageRef> images = inlineImages(draft);
+        for (Draft.Block block : draft.blocks()) {
+            if (block.image()) images.put(names.get(block.sourceId()), new Vault.ImageRef(block.sourceId(), block.bytes()));
+        }
+        return new Copied(exportMarkdown(draft), Vault.ImageRef.immutable(images));
+    }
+
+    static Map<String, Vault.ImageRef> inlineImages(Draft draft) {
+        Map<String, Vault.ImageRef> images = new LinkedHashMap<>();
+        for (Draft.Block block : draft.blocks()) images.putAll(block.images());
+        return images;
+    }
+
+    static Map<String, Vault.ImageRef> keepImages(String source, Map<String, Vault.ImageRef> existing) {
+        if (existing.isEmpty()) return existing;
+        Map<String, Vault.ImageRef> used = new HashMap<>();
+        for (Node node = SOURCE_PARSER.parse(source); node != null; node = nextNode(node)) {
+            if (node instanceof Image image && existing.containsKey(image.getDestination())) {
+                used.put(image.getDestination(), existing.get(image.getDestination()));
+            }
+        }
+        return used;
+    }
+
+    private static Node nextNode(Node node) {
+        if (node.getFirstChild() != null) return node.getFirstChild();
+        while (node != null && node.getNext() == null) node = node.getParent();
+        return node == null ? null : node.getNext();
     }
 
     static String linkProse(String source) {
@@ -140,6 +177,9 @@ final class Article {
 
     static String formatText(Draft.Block block, boolean markdown) {
         String content = block.content();
+        if (block.format().listStyle() != null) {
+            return Checklist.display(block.listItems(), block.listStyle(), markdown);
+        }
         Draft.Block.Kind kind = block.kind();
         return switch (kind) {
             case SUBHEADING -> markdown ? "## " + content : content;
@@ -148,11 +188,12 @@ final class Article {
             case QUOTE, BULLETS, NUMBERED -> formatLines(content, kind, markdown);
             case CHECKLIST -> Checklist.render(Checklist.items(content), markdown);
             case CODE -> markdown ? fencedCode(content) : content;
-            case TEXT -> markdown ? textMarkdown(content, block.format()) : content;
+            case TEXT, WEB -> markdown ? textMarkdown(content, block.format()) : content;
         };
     }
 
     static String textMarkdown(String content, TextFormat format) {
+        if (format == TextFormat.URL && Vault.isWebLink(content)) return "<" + content.trim() + ">";
         return format.markdown(content) ? content : literalMarkdown(content);
     }
 
@@ -160,12 +201,37 @@ final class Article {
         if (!WEB_SCHEME.matcher(content).find()) return null;
         String source = textMarkdown(content, format);
         for (Node node = LINK_PARSER.parse(source); node != null; node = nextProseNode(node)) {
-            if (node instanceof Link link && Vault.isWebLink(link.getDestination())) {
-                URI url = URI.create(link.getDestination());
-                if (url.getRawUserInfo() == null) return url;
+            if (node instanceof Link link) {
+                URI url = webUri(link.getDestination());
+                if (url != null) return url;
             }
         }
         return null;
+    }
+
+    static URI standaloneWebLink(String content, TextFormat format) {
+        if (!WEB_SCHEME.matcher(content).find()) return null;
+        String trimmed = content.trim();
+        if (Vault.isWebLink(trimmed)) return webUri(trimmed);
+        if (!format.markdown(content)) return null;
+        Node paragraph = LINK_PARSER.parse(trimmed).getFirstChild();
+        return paragraph instanceof Paragraph && paragraph.getNext() == null
+                ? standaloneWebLink(paragraph) : null;
+    }
+
+    static URI standaloneWebLink(Node paragraph) {
+        return paragraph.getFirstChild() instanceof Link link && link.getNext() == null
+                ? webUri(link.getDestination()) : null;
+    }
+
+    static URI webUri(String address) {
+        if (!Vault.isWebLink(address)) return null;
+        URI url = URI.create(address.trim());
+        return url.getRawUserInfo() == null ? url : null;
+    }
+
+    static String webCardLabel(URI url) {
+        return LinkPreview.youtubeId(url).isEmpty() ? "網址" : "影片";
     }
 
     private static String literalMarkdown(String content) {
@@ -242,12 +308,22 @@ final class Article {
         HashSet<String> written = new HashSet<>();
         try (ZipOutputStream zip = new ZipOutputStream(destination)) {
             write(zip, "article.md", exportMarkdown(draft).getBytes(StandardCharsets.UTF_8));
-            for (int index = 0; index < draft.blocks().size(); index++) {
-                Draft.Block block = draft.blocks().get(index);
-                if (!block.image() || !written.add(block.sourceId())) continue;
+            for (Draft.Block block : draft.blocks()) {
+                if (!block.image()) continue;
+                String path = names.get(block.sourceId());
+                if (!written.add(path)) continue;
                 byte[] bytes = vault.draftImage(draft, block);
                 try {
-                    write(zip, names.get(block.sourceId()), bytes);
+                    write(zip, path, bytes);
+                } finally {
+                    Arrays.fill(bytes, (byte) 0);
+                }
+            }
+            for (var image : inlineImages(draft).entrySet()) {
+                if (!written.add(image.getKey())) continue;
+                byte[] bytes = vault.inlineImage(image.getValue());
+                try {
+                    write(zip, image.getKey(), bytes);
                 } finally {
                     Arrays.fill(bytes, (byte) 0);
                 }
@@ -257,19 +333,18 @@ final class Article {
 
     static HashMap<String, String> imageNames(Draft draft) {
         HashMap<String, String> names = new HashMap<>();
-        for (int index = 0; index < draft.blocks().size(); index++) {
-            Draft.Block block = draft.blocks().get(index);
+        for (Draft.Block block : draft.blocks()) {
             if (block.image() && !names.containsKey(block.sourceId())) {
-                names.put(block.sourceId(), imageName(block, index));
+                names.put(block.sourceId(), imageName(block));
             }
         }
         return names;
     }
 
-    private static String imageName(Draft.Block block, int index) {
+    private static String imageName(Draft.Block block) {
         String extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(block.mime());
         if (extension == null || !extension.matches("[a-z0-9]+")) extension = "img";
-        return String.format(Locale.ROOT, "images/%02d.%s", index + 1, extension);
+        return "images/" + block.sourceId() + "." + extension;
     }
 
     private static void write(ZipOutputStream zip, String name, byte[] bytes) throws Exception {

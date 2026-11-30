@@ -38,11 +38,17 @@ public final class PinbaoRegression extends Instrumentation {
     private record Point(float x, float y) {}
     private boolean contentOnly;
     private boolean linksOnly;
+    private boolean cardsOnly;
+    private boolean markdownMediaOnly;
+    private boolean articleImagesOnly;
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
         contentOnly = arguments != null && "content".equals(arguments.getString("scope"));
         linksOnly = arguments != null && "links".equals(arguments.getString("scope"));
+        cardsOnly = arguments != null && "cards".equals(arguments.getString("scope"));
+        markdownMediaOnly = arguments != null && "markdown-media".equals(arguments.getString("scope"));
+        articleImagesOnly = arguments != null && "article-images".equals(arguments.getString("scope"));
         start();
     }
 
@@ -50,7 +56,7 @@ public final class PinbaoRegression extends Instrumentation {
         Bundle report = new Bundle();
         try {
             Vault vault = Vault.get(getTargetContext());
-            if (!contentOnly && !linksOnly) {
+            if (!contentOnly && !linksOnly && !cardsOnly && !markdownMediaOnly && !articleImagesOnly) {
                 checklist();
                 arrangement();
                 privacy(vault, UUID.randomUUID().toString());
@@ -58,17 +64,200 @@ public final class PinbaoRegression extends Instrumentation {
                 reorder(vault, UUID.randomUUID().toString());
                 workspace(vault, UUID.randomUUID().toString());
             }
-            if (!linksOnly) contentEditing(vault, UUID.randomUUID().toString());
-            linkPreviews(vault, UUID.randomUUID().toString());
+            if (!articleImagesOnly) {
+                if (!linksOnly && !cardsOnly && !markdownMediaOnly) contentEditing(vault, UUID.randomUUID().toString());
+                if (!cardsOnly && !markdownMediaOnly) linkPreviews(vault, UUID.randomUUID().toString());
+                if (!linksOnly && !markdownMediaOnly) sharedCards(vault, UUID.randomUUID().toString());
+                if (!linksOnly && !cardsOnly) markdownMedia(vault, UUID.randomUUID().toString());
+            }
+            if (!linksOnly && !cardsOnly && !markdownMediaOnly) articleImages(vault, UUID.randomUUID().toString());
             var config = getTargetContext().getResources().getConfiguration();
             int dpi = getTargetContext().getResources().getDisplayMetrics().densityDpi;
-            report.putString("stream", "PASS " + (linksOnly ? "" : (contentOnly ? "" : "Pinbao, ")
-                    + "content editing, Markdown, image preview, and ") + "URL and video preview at " + config.screenWidthDp
+            String suite = articleImagesOnly ? "article image round trip" : markdownMediaOnly ? "Markdown media"
+                    : cardsOnly ? "shared cards" : linksOnly ? "URL and video preview"
+                    : (contentOnly ? "" : "Pinbao, ") + "content editing, previews, and shared cards";
+            report.putString("stream", "PASS " + suite + " at " + config.screenWidthDp
                     + "dp, font scale " + config.fontScale + ", density " + dpi + "dpi\n");
             finish(Activity.RESULT_OK, report);
         } catch (Throwable error) {
             report.putString("stream", android.util.Log.getStackTraceString(error));
             finish(Activity.RESULT_CANCELED, report);
+        }
+    }
+
+    private void articleImages(Vault vault, String marker) throws Exception {
+        var bitmap = android.graphics.Bitmap.createBitmap(20, 16, android.graphics.Bitmap.Config.ARGB_8888);
+        bitmap.eraseColor(Color.BLUE);
+        var bytes = new java.io.ByteArrayOutputStream();
+        bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, bytes);
+        bitmap.recycle();
+        Vault.Entry image = vault.addAttachment("image/png", marker + ".png", bytes.toByteArray(), false, "");
+        String remote = "https://127.0.0.1/image.png";
+        Vault.Entry source = vault.addText("- [ ] " + marker + "\n\n![外部圖](" + remote + ")",
+                TextFormat.MARKDOWN_CARD, false, "");
+        Draft draft = vault.createDraft("圖片往返 " + marker.replace("-", ""));
+        vault.addDraftClips(draft.id(), List.of(source.id(), image.id()), false);
+        Draft reinserted = vault.createDraft("再次插入 " + marker);
+        MainActivity activity = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        try {
+            await(() -> onMain(() -> activity.canAct() && action(activity, "拼報") != null), "article clip screen");
+            onMain(() -> action(activity, "拼報").performClick());
+            await(() -> onMain(() -> activity.canAct() && named(root(activity), draft.title()) != null), "article shelf");
+            onMain(() -> button((View) named(root(activity), draft.title()).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> activity.canAct() && action(activity, "複製全文") != null), "article workspace");
+            onMain(() -> action(activity, "複製全文").performClick());
+            var clipboard = activity.getSystemService(android.content.ClipboardManager.class);
+            await(() -> onMain(() -> {
+                var clip = clipboard.getPrimaryClip();
+                return activity.canAct() && clip != null && clip.getItemAt(0).getText() != null
+                        && clip.getItemAt(0).getText().toString().startsWith("# " + draft.title());
+            }), "article Markdown copied to the clipboard");
+            String body = onMain(() -> clipboard.getPrimaryClip().getItemAt(0).getText().toString());
+            onMain(() -> action(activity, "剪輯").performClick());
+            await(() -> onMain(() -> activity.canAct() && activity.hasWindowFocus()
+                    && action(activity, "儲存目前剪貼簿") != null), "ready to capture the copied article");
+            onMain(() -> action(activity, "儲存目前剪貼簿").performClick());
+            await(() -> onMain(() -> dialog(activity) != null && named(dialogRoot(activity),
+                    "將 Markdown 文章與圖片保存到本機加密資料庫。") != null), "capture recognizes the copied article and image");
+            onMain(() -> dialog(activity).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+            await(() -> onMain(() -> activity.canAct() && named(root(activity), body) != null), "stored article card visible");
+            Vault.Entry saved = vault.list().stream().filter(entry -> entry.content().equals(body)).findFirst().orElseThrow();
+            check(saved.format() == TextFormat.MARKDOWN_CARD && saved.images().size() == 1
+                    && Vault.Entry.fromJson(saved.toJson()).equals(saved), "copied Markdown and attachments persist together");
+            vault.delete(image.id());
+            vault.deleteDraft(vault.draft(draft.id()));
+            check(java.util.Arrays.equals(bytes.toByteArray(), vault.inlineImage(saved.images().values().iterator().next())),
+                    "recaptured image survives deleting the original card and the source draft");
+            onMain(() -> named(root(activity), body).performClick());
+            await(() -> onMain(() -> activity.markdownPreview != null), "saved Markdown reader");
+            MarkdownPreview viewer = onMain(() -> activity.markdownPreview);
+            await(() -> previewHas(viewer, "Array.from(document.images).some(i => i.naturalWidth === 20"
+                    + " && i.src.startsWith('data:image/webp;')) && document.querySelector('.media-image a:last-child').href === '"
+                    + remote + "' && mediaCards[0].state === 'failed'"),
+                    "retained image displays, while a blocked remote host leaves an external image link");
+            Draft inserted = vault.addDraftClips(reinserted.id(), List.of(saved.id()), false);
+            var zipped = new java.io.ByteArrayOutputStream();
+            Article.writeZip(vault, inserted, zipped);
+            try (var zip = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(zipped.toByteArray()))) {
+                check(zip.getNextEntry().getName().equals("article.md"), "ZIP starts with Markdown source");
+                check(zip.getNextEntry().getName().equals(saved.images().keySet().iterator().next()),
+                        "ZIP contains the named image");
+                var extracted = new java.io.ByteArrayOutputStream();
+                byte[] buffer = new byte[256];
+                for (int length; (length = zip.read(buffer)) != -1;) extracted.write(buffer, 0, length);
+                check(java.util.Arrays.equals(extracted.toByteArray(), bytes.toByteArray()), "ZIP includes its inline image");
+            }
+
+            onMain(() -> dialog(activity).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+            await(() -> onMain(activity::hasWindowFocus), "clip list focused after closing the article");
+            runOnMainSync(() -> activity.copyArticle("私密拼報", new Article.Copied(body, saved.images()), true));
+            onMain(() -> action(activity, "新增文字").performClick());
+            onMain(() -> choose(dialog(activity).getListView(), "Markdown"));
+            runOnMainSync(() -> {
+                editInput(activity).setText(body);
+                described(dialogRoot(activity), "預覽").performClick();
+            });
+            await(() -> onMain(() -> activity.markdownPreview != null), "manually pasted article opens its reader");
+            MarkdownPreview pasted = onMain(() -> activity.markdownPreview);
+            await(() -> previewHas(pasted, "Array.from(document.images).some(i => i.naturalWidth === 20)"
+                    + " && mediaCards[0].manual === '1' && mediaCards[0].state === 'new' && !mediaCards[0].load.hidden"),
+                    "manually pasted private article keeps local images and waits for consent before loading remote images");
+            runOnMainSync(() -> {
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("fixture", "replacement"));
+                dialog(activity).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            });
+            await(() -> onMain(() -> activity.canAct() && dialog(activity) == null), "pasted private article saves");
+            check(vault.list().stream().anyMatch(entry -> entry.sensitive() && entry.content().equals(body)
+                    && entry.images().equals(saved.images())), "verified pasted content keeps its privacy and images after clipboard changes");
+        } finally {
+            runOnMainSync(activity::finish);
+            for (Draft stored : vault.drafts()) {
+                if (stored.id().equals(draft.id()) || stored.id().equals(reinserted.id())) vault.deleteDraft(stored);
+            }
+            for (Vault.Entry entry : vault.list()) {
+                if (entry.id().equals(image.id()) || entry.id().equals(source.id())
+                        || entry.content().startsWith("# " + draft.title())) vault.delete(entry.id());
+            }
+        }
+    }
+
+    private void markdownMedia(Vault vault, String marker) throws Exception {
+        String webUrl = "https://127.0.0.1/" + marker;
+        String videoUrl = "https://youtu.be/M7lc1UVf-VE";
+        String body = "# " + marker + "\n\n[網站] (" + webUrl + ")\n\n[查看網站](" + webUrl + ")\n\n"
+                + ("本文內的 [連結](" + webUrl + ") 照常顯示。\n\n").repeat(22)
+                + "```\n" + videoUrl + "\n```\n\n" + videoUrl;
+        Vault.Entry note = vault.addText(body, "", TextFormat.MARKDOWN_CARD, false, "");
+        Vault.Entry website = vault.addText("[網站](" + webUrl + ")", "", TextFormat.MARKDOWN_CARD, false, "");
+        Vault.Entry video = vault.addText(videoUrl, videoUrl, TextFormat.URL, false, "");
+        Draft draft = vault.createDraft("Markdown 媒體 " + marker);
+        vault.addDraftClips(draft.id(), List.of(note.id(), website.id(), video.id()), false);
+        MainActivity activity = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        try {
+            await(() -> onMain(() -> activity.canAct() && named(root(activity), body) != null), "Markdown clip is visible");
+            check(note.type().equals("Markdown") && website.type().equals("網址") && video.type().equals("影片"),
+                    "only standalone links determine the card label");
+            check(onMain(() -> named(root(activity), "網址") != null && named(root(activity), "影片") != null),
+                    "both labels are visible in the clip list");
+            onMain(() -> named(root(activity), body).performClick());
+            await(() -> onMain(() -> activity.markdownPreview != null), "clip opens its Markdown reader");
+            MarkdownPreview reader = onMain(() -> activity.markdownPreview);
+            await(() -> previewHas(reader, "mediaCards.length === 2 && mediaCards[0].state === 'failed'"
+                    + " && mediaCards[1].state === 'new'"), "only the visible website preview loads automatically");
+            await(() -> previewHas(reader, "mediaCards[0].box.previousElementSibling.querySelector('a').href === '" + webUrl
+                    + "' && document.querySelector('pre').textContent.includes('" + videoUrl + "')"),
+                    "original link is usable after failure and code stays literal");
+
+            String play = "mediaCards[1].toggle";
+            await(() -> onMain(reader::hasWindowFocus), "Markdown reader accepts touch");
+            Point position = webPoint(reader, play);
+            await(() -> previewHas(reader, "(() => { const b = " + play + ".getBoundingClientRect(); return "
+                    + "document.elementFromPoint(b.left + b.width/2, b.top + b.height/2) === " + play + "; })()"),
+                    "play link is in the visible Markdown viewport");
+            runOnMainSync(() -> reader.evaluateJavascript("document.addEventListener('click', event => "
+                    + "{ document.body.dataset.mediaTap = String(event.target === " + play + "); }, {once:true})", null));
+            long down = SystemClock.uptimeMillis();
+            dragEvent(down, MotionEvent.ACTION_DOWN, position);
+            SystemClock.sleep(60);
+            dragEvent(down, MotionEvent.ACTION_UP, position);
+            await(() -> previewHas(reader, "document.body.dataset.mediaTap === 'true'"), "touch reaches the play link");
+            await(() -> onMain(() -> {
+                View player = described(reader.container(), "YouTube 內嵌播放器");
+                return player != null && player.isShown() && player.getWidth() > 0 && player.getHeight() > 0;
+            }), "inline Markdown player is visible in the article");
+            android.webkit.WebView player = onMain(() ->
+                    (android.webkit.WebView) described(reader.container(), "YouTube 內嵌播放器"));
+            await(() -> previewHas(player, "((document.querySelector('iframe') || {}).src || '')"
+                    + ".includes('/embed/M7lc1UVf-VE')") || onMain(() -> !player.isAttachedToWindow()),
+                    "the visible player embeds the selected video or reports a connection failure");
+            if (!onMain(player::isAttachedToWindow)) {
+                await(() -> previewHas(reader, "mediaCards[1].player.hidden"
+                        + " && mediaCards[1].box.previousElementSibling.querySelector('a').href === '" + videoUrl + "'"),
+                        "failed playback preserves its original link");
+            }
+            onMain(() -> described(dialogRoot(activity), "編輯").performClick());
+            await(() -> onMain(() -> !player.isAttachedToWindow() && body.contentEquals(editInput(activity).getText())),
+                    "return to editing destroys player and preserves original source");
+            onMain(() -> dialog(activity).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+            onMain(() -> action(activity, "拼報").performClick());
+            await(() -> onMain(() -> activity.canAct() && named(root(activity), draft.title()) != null), "media Pinbao shelf");
+            onMain(() -> button((View) named(root(activity), draft.title()).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> activity.canAct() && action(activity, "預覽全文") != null), "media Pinbao workspace");
+            check(onMain(() -> named(root(activity), "網址") != null && named(root(activity), "影片") != null),
+                    "both labels are visible in Pinbao");
+            onMain(() -> action(activity, "預覽全文").performClick());
+            await(() -> onMain(() -> activity.markdownPreview != null), "Pinbao opens its Markdown reader");
+            MarkdownPreview article = onMain(() -> activity.markdownPreview);
+            await(() -> previewHas(article, "mediaCards.length === 4 && mediaCards[0].state === 'failed'"),
+                    "Pinbao uses the same rule for standalone links");
+        } finally {
+            runOnMainSync(activity::finish);
+            vault.deleteDraft(vault.draft(draft.id()));
+            vault.delete(note.id());
+            vault.delete(website.id());
+            vault.delete(video.id());
         }
     }
 
@@ -114,6 +303,8 @@ public final class PinbaoRegression extends Instrumentation {
                 "", TextFormat.MARKDOWN, false, "");
         Vault.Entry page = vault.addText("Page " + marker + "\n" + unreachable,
                 primary, TextFormat.PLAIN, false, "");
+        Draft mediaDraft = vault.createDraft("影音 " + marker);
+        vault.addDraftClips(mediaDraft.id(), List.of(video.id()), false);
         MainActivity screen = null;
         try {
             screen = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
@@ -155,6 +346,18 @@ public final class PinbaoRegression extends Instrumentation {
             await(() -> onMain(() -> find(videoCard, view -> view instanceof android.webkit.WebView) == null
                     && described(videoCard, "播放 YouTube").isShown()), "stopping restores the same card");
 
+            onMain(() -> action(ui, "拼報").performClick());
+            await(() -> onMain(() -> ui.canAct() && named(root(ui), mediaDraft.title()) != null), "video Pinbao shelf");
+            onMain(() -> button((View) named(root(ui), mediaDraft.title()).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> ui.canAct() && described(root(ui), "播放 YouTube") != null), "Pinbao inline video");
+            onMain(() -> described(root(ui), "播放 YouTube").performClick());
+            await(() -> onMain(() -> button(root(ui), "停止") != null
+                    && find(root(ui), view -> view instanceof android.webkit.WebView) != null), "Pinbao inline player starts");
+            View pinbaoPlayer = onMain(() -> find(root(ui), view -> view instanceof android.webkit.WebView));
+            onMain(() -> action(ui, "剪輯").performClick());
+            await(() -> onMain(() -> !pinbaoPlayer.isAttachedToWindow()
+                    && ui.canAct() && action(ui, "新增文字") != null), "leaving Pinbao detaches its player");
+
             AtomicReference<String> opened = new AtomicReference<>();
             ActivityMonitor browser = new ActivityMonitor() {
                 @Override public ActivityResult onStartActivity(Intent intent) {
@@ -167,6 +370,10 @@ public final class PinbaoRegression extends Instrumentation {
             try {
                 onMain(() -> described((View) named(root(ui), page.content()).getParent(), "開啟連結").performClick());
                 await(() -> primary.equals(opened.get()), "toolbar opens the separately stored URL");
+                View refreshedPage = onMain(() -> (View) named(root(ui), page.content()).getParent());
+                runOnMainSync(() -> refreshedPage.requestRectangleOnScreen(new android.graphics.Rect(
+                        0, 0, refreshedPage.getWidth(), refreshedPage.getHeight()), true));
+                await(() -> onMain(() -> button(refreshedPage, "開啟內文連結") != null), "body preview is restored");
                 onMain(() -> button((View) named(root(ui), page.content()).getParent(), "開啟內文連結").performClick());
                 await(() -> unreachable.equals(opened.get()), "preview opens the URL from the body");
             } finally {
@@ -178,10 +385,147 @@ public final class PinbaoRegression extends Instrumentation {
                 MainActivity ui = screen;
                 runOnMainSync(ui::finish);
             }
+            vault.deleteDraft(vault.draft(mediaDraft.id()));
             vault.delete(page.id());
             vault.delete(video.id());
             vault.delete(attributeOnly.id());
             vault.delete(hidden.id());
+        }
+    }
+
+    private void sharedCards(Vault vault, String marker) throws Exception {
+        String item = "買牛奶 " + marker;
+        String checked = "- [x] " + item + "\n- [ ] 第二項";
+        var ordered = Checklist.Style.ORDERED;
+        var bullets = Checklist.Style.BULLETS;
+        var tasks = Checklist.Style.TASKS;
+        check(Checklist.display(Checklist.items(checked), ordered, true).equals("1. " + item + "\n2. 第二項"),
+                "ordered output uses its own style");
+        check(Checklist.display(Checklist.items(checked), bullets, true).equals("- " + item + "\n- 第二項"),
+                "bullet output uses its own style");
+        check(Checklist.display(Checklist.items(checked), tasks, true).equals(checked),
+                "task output includes its checked state");
+        var old = Draft.Block.text(Draft.Block.Kind.NUMBERED.mime, item + "\n[X] literal");
+        check(old.listStyle() == ordered && !old.listItems().get(1).checked()
+                && old.listItems().get(1).text().equals("[X] literal"), "old numbered blocks keep literal content");
+
+        String orderedItem = "有序篩選 " + marker;
+        String bulletItem = "無序篩選 " + marker;
+        String privateItem = "私密篩選 " + marker;
+        String privateTitle = "私密清單 " + marker;
+        String markdownBody = "- [ ] Markdown 篩選 " + marker;
+        String website = "https://example.invalid/" + marker;
+        String video = "https://youtu.be/M7lc1UVf-VE?fixture=" + marker;
+        var filterFixtures = List.of(
+                vault.addText("- [ ] " + orderedItem, ordered.format, false, ""),
+                vault.addText("- [ ] " + bulletItem, bullets.format, false, ""),
+                vault.addText("- [ ] " + privateItem, tasks.format, true, privateTitle),
+                vault.addText(markdownBody, website, TextFormat.MARKDOWN_CARD, false, ""),
+                vault.addText(website, "", TextFormat.MARKDOWN_CARD, false, ""),
+                vault.addText(video, TextFormat.URL, false, ""));
+
+        MainActivity screen = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        Vault.Entry created = null;
+        Draft draft = null;
+        try {
+            await(() -> onMain(() -> screen.canAct() && action(screen, "新增文字") != null), "shared cards home");
+            onMain(() -> action(screen, "新增文字").performClick());
+            onMain(() -> choose(dialog(screen).getListView(), "清單"));
+            runOnMainSync(() -> {
+                editInput(screen).setText(checked);
+                named(dialogRoot(screen), "有序").performClick();
+                dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            });
+            await(() -> onMain(() -> screen.canAct() && named(root(screen), "1. " + item) != null),
+                    "new ordered list renders on the clip card");
+            created = vault.list().stream().filter(entry -> entry.content().equals(checked)).findFirst().orElseThrow();
+            check(created.format() == TextFormat.LIST_ORDERED, "clip style is stored beside canonical checked data");
+            check(Vault.Entry.fromJson(created.toJson()).equals(created), "typed clip survives JSON round trip");
+
+            draft = vault.createDraft("清單 " + marker);
+            Draft target = draft;
+            onMain(() -> {
+                View row = named(root(screen), "1. " + item);
+                return described((View) row.getParent().getParent(), "加入拼報").performClick();
+            });
+            await(() -> onMain(() -> dialog(screen) != null && dialog(screen).getListView() != null), "list Pinbao picker");
+            onMain(() -> choose(dialog(screen).getListView(), target.title()));
+            await(() -> onMain(() -> screen.canAct() && dialog(screen) == null), "list added to Pinbao");
+            Draft copied = vault.draft(draft.id());
+            check(copied.blocks().get(0).listStyle() == ordered && copied.blocks().get(0).listItems().get(0).checked(),
+                    "Pinbao copies the saved style and hidden check state");
+            check(Article.exportMarkdown(copied).contains("1. " + item)
+                    && !Article.exportMarkdown(copied).contains("[x]"), "export follows the active style");
+            var taskBlock = copied.blocks().get(0).withText(checked, TextFormat.LIST_TASKS);
+            Draft taskDraft = vault.updateDraft(copied, copied.withContent(copied.title(), List.of(taskBlock)));
+            var article = Article.preview(taskDraft);
+            int task = article.source().indexOf("[x]");
+            Draft changed = article.toggle(taskDraft, task, false);
+            check(!changed.blocks().get(0).listItems().get(0).checked()
+                    && Checklist.items(vault.entry(created.id()).content()).get(0).checked(),
+                    "full-preview toggle updates the Pinbao copy only");
+
+            View listRow = onMain(() -> named(root(screen), "1. " + item));
+            View card = (View) listRow.getParent().getParent();
+            onMain(() -> button(card, "編輯清單").performClick());
+            runOnMainSync(() -> {
+                named(dialogRoot(screen), "待辦").performClick();
+                dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            });
+            await(() -> onMain(() -> named(root(screen), item) instanceof android.widget.CheckBox box
+                    && box.isChecked()), "switching back to tasks recalls the checked state");
+            onMain(() -> named(root(screen), item).performClick());
+            await(() -> onMain(() -> named(root(screen), item) instanceof android.widget.CheckBox box
+                    && !box.isChecked() && screen.canAct()), "the native checkbox changes the saved clip");
+            check(!Checklist.items(vault.entry(created.id()).content()).get(0).checked(),
+                    "native checkbox is persisted");
+            await(() -> onMain(() -> button(root(screen), "全部").getWidth() > 0), "filter buttons laid out");
+            runOnMainSync(() -> checkFilterLayout(screen));
+            check(onMain(() -> named(root(screen), markdownBody) != null && named(root(screen), privateTitle) != null
+                    && named(root(screen), privateItem) == null), "All shows both Markdown and the masked private card");
+            onMain(() -> button(root(screen), "文字").performClick());
+            check(onMain(() -> named(root(screen), markdownBody) != null && named(root(screen), item) == null
+                    && named(root(screen), website) == null && named(root(screen), video) == null
+                    && named(root(screen), privateTitle) == null), "Text shows only public text and Markdown cards");
+            onMain(() -> button(root(screen), "連結").performClick());
+            check(onMain(() -> named(root(screen), website) != null && named(root(screen), video) != null
+                    && named(root(screen), markdownBody) == null && named(root(screen), privateTitle) == null),
+                    "Links shows website and video cards rather than cards with only a primary link attribute");
+            onMain(() -> button(root(screen), "私密").performClick());
+            check(onMain(() -> named(root(screen), privateTitle) != null && named(root(screen), privateItem) == null
+                    && named(root(screen), markdownBody) == null && named(root(screen), item) == null),
+                    "Private shows only masked private cards");
+            onMain(() -> button(root(screen), "清單").performClick());
+            check(onMain(() -> named(root(screen), "1. " + orderedItem) != null
+                    && named(root(screen), "• " + bulletItem) != null && named(root(screen), item) != null
+                    && named(root(screen), markdownBody) == null && named(root(screen), privateTitle) == null),
+                    "List includes all public list styles and leaves private lists out");
+            runOnMainSync(() -> ((EditText) find(root(screen), view -> view instanceof EditText)).setText("有序篩選"));
+            check(onMain(() -> named(root(screen), "1. " + orderedItem) != null
+                    && named(root(screen), "• " + bulletItem) == null && named(root(screen), item) == null),
+                    "search narrows the List filter");
+        } finally {
+            runOnMainSync(screen::finish);
+            for (Vault.Entry fixture : filterFixtures) vault.delete(fixture.id());
+            if (draft != null) vault.deleteDraft(vault.draft(draft.id()));
+            if (created != null) vault.delete(created.id());
+        }
+    }
+
+    private static void checkFilterLayout(MainActivity screen) {
+        View first = button(root(screen), "全部");
+        ViewGroup row = (ViewGroup) first.getParent();
+        View viewport = (View) row.getParent();
+        check(row.getChildCount() == 6, "six classification buttons");
+        for (int index = 0; index < row.getChildCount(); index++) {
+            View chip = row.getChildAt(index);
+            check(chip.getWidth() >= screen.dp(48) && chip.getHeight() >= screen.dp(48)
+                    && Math.abs(chip.getWidth() - first.getWidth()) <= 1, "equal buttons with 48 dp touch targets");
+        }
+        var config = screen.getResources().getConfiguration();
+        if (config.fontScale == 1f && config.screenWidthDp >= 360) {
+            check(row.getWidth() == viewport.getWidth(), "all six buttons fill the viewport without scrolling");
         }
     }
 
@@ -685,6 +1029,7 @@ public final class PinbaoRegression extends Instrumentation {
             await(() -> onMain(() -> screen.canAct() && dialog(screen) == null
                     && clipAction(screen, image.content(), "開啟").isEnabled()), "image has primary URL");
             check(vault.entry(image.id()).url().equals(imageUrl), "image URL persisted");
+            inspectClipImage(screen, image);
 
             onMain(() -> named(root(screen), original).performClick());
             await(() -> onMain(() -> dialogRoot(screen).getHeight() >= root(screen).getHeight() * 0.85),
@@ -731,6 +1076,7 @@ public final class PinbaoRegression extends Instrumentation {
             await(() -> onMain(() -> screen.canAct() && dialog(screen) == null), "editor saved");
             String edited = checkedClip + "\n\n新增段落";
             onMain(() -> action(screen, "新增文字").performClick());
+            onMain(() -> choose(dialog(screen).getListView(), "Markdown"));
             runOnMainSync(() -> {
                 View editorRoot = dialogRoot(screen);
                 check(named(editorRoot, "標為私密") == null, "new editor omits private option");
@@ -767,33 +1113,6 @@ public final class PinbaoRegression extends Instrumentation {
                 return mask.isEnabled() && !mask.isChecked();
             }), "copied public text can be captured as public");
             onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
-
-
-            runOnMainSync(() -> {
-                View card = named(root(screen), image.content());
-                card.performClick();
-                check(card != null, "fixture image card");
-            });
-            await(() -> onMain(() -> dialog(screen) != null
-                    && find(dialogRoot(screen), view -> view instanceof ZoomImage) != null), "fullscreen image");
-            await(() -> onMain(() -> {
-                View photo = find(dialogRoot(screen), view -> view instanceof ZoomImage);
-                return photo.getHeight() >= root(screen).getHeight() * 0.65;
-            }), "image fills viewer body");
-            ZoomImage photo = onMain(() -> (ZoomImage) find(dialogRoot(screen), view -> view instanceof ZoomImage));
-            float base = onMain(() -> scale(photo));
-            runOnMainSync(() -> {
-                long now = SystemClock.uptimeMillis();
-                for (int tap = 0; tap < 2; tap++) {
-                    tap(photo, now + tap * 90, MotionEvent.ACTION_DOWN);
-                    tap(photo, now + tap * 90 + 40, MotionEvent.ACTION_UP);
-                }
-            });
-            check(onMain(() -> scale(photo) > base), "double tap zooms");
-            onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_NEUTRAL).performClick());
-            check(onMain(() -> scale(photo) == base), "reset zoom");
-            onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
-
             View search = onMain(() -> find(root(screen), v -> v instanceof EditText));
             runOnMainSync(() -> {
                 ScrollView list = (ScrollView) find(root(screen), v -> v instanceof ScrollView);
@@ -897,6 +1216,39 @@ public final class PinbaoRegression extends Instrumentation {
         }
     }
 
+    private void inspectClipImage(MainActivity screen, Vault.Entry image) {
+        onMain(() -> {
+            View thumbnail = described((View) named(root(screen), image.content()).getParent(), "剪輯圖片縮圖");
+            return thumbnail.requestRectangleOnScreen(new android.graphics.Rect(
+                    0, 0, thumbnail.getWidth(), thumbnail.getHeight()), true);
+        });
+        await(() -> onMain(() -> {
+            View thumbnail = described((View) named(root(screen), image.content()).getParent(), "剪輯圖片縮圖");
+            return thumbnail instanceof android.widget.ImageView view && view.getDrawable() != null;
+        }), "public clip decodes an inline thumbnail");
+        onMain(() -> described((View) named(root(screen), image.content()).getParent(), "剪輯圖片縮圖").performClick());
+        await(() -> onMain(() -> dialog(screen) != null
+                && find(dialogRoot(screen), view -> view instanceof ZoomImage) != null), "fullscreen image");
+        await(() -> onMain(() -> {
+            View photo = find(dialogRoot(screen), view -> view instanceof ZoomImage);
+            return photo.getHeight() >= root(screen).getHeight() * 0.65;
+        }), "image fills viewer body");
+        ZoomImage photo = onMain(() -> (ZoomImage) find(dialogRoot(screen), view -> view instanceof ZoomImage));
+        float base = onMain(() -> scale(photo));
+        runOnMainSync(() -> {
+            long now = SystemClock.uptimeMillis();
+            for (int tap = 0; tap < 2; tap++) {
+                tap(photo, now + tap * 90, MotionEvent.ACTION_DOWN);
+                tap(photo, now + tap * 90 + 40, MotionEvent.ACTION_UP);
+            }
+        });
+        check(onMain(() -> scale(photo) > base), "double tap zooms");
+        onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_NEUTRAL).performClick());
+        check(onMain(() -> scale(photo) == base), "reset zoom");
+        onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+        await(() -> onMain(screen::hasWindowFocus), "image viewer returns focus to the clip list");
+    }
+
     private void inspectClipPreview(MarkdownPreview web, String expected) {
         await(() -> previewHas(web,
                 "(document.querySelector('blockquote strong') || {}).textContent === '" + expected + "'"
@@ -978,6 +1330,7 @@ public final class PinbaoRegression extends Instrumentation {
         Point box = webPoint(web, selector);
         long onset = SystemClock.uptimeMillis();
         dragEvent(onset, MotionEvent.ACTION_DOWN, box);
+        SystemClock.sleep(60);
         dragEvent(onset, MotionEvent.ACTION_UP, box);
         await(() -> previewHas(web, "pending === null && (" + selector + ").checked === " + checked),
                 "task click changes and acknowledges the check state");
@@ -1061,7 +1414,7 @@ public final class PinbaoRegression extends Instrumentation {
             check(vault.entry(original.id()).sensitive() && vault.entry(original.id()).title().isEmpty(),
                     "protecting can clear exposed title");
             await(() -> onMain(screen::hasWindowFocus), "private clip screen focused");
-            runOnMainSync(() -> screen.copyArticle("私密拼報", value, true));
+            runOnMainSync(() -> screen.copyArticle("私密拼報", new Article.Copied(value, java.util.Collections.emptyMap()), true));
             android.content.ClipboardManager manager = screen.getSystemService(android.content.ClipboardManager.class);
             check(onMain(() -> isSensitiveClipboard(manager.getPrimaryClip())), "system clip stays sensitive");
             onMain(() -> action(screen, "儲存目前剪貼簿").performClick());

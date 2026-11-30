@@ -56,10 +56,13 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 public final class MainActivity extends Activity {
@@ -68,7 +71,7 @@ public final class MainActivity extends Activity {
     private static final int ENABLE_LOCK = 12;
     private static final String SENSITIVE = "android.content.extra.IS_SENSITIVE";
     private static final String VERIFIED_COPY = "dev.local.clipvault.VERIFIED_COPY";
-    private static final String[] FILTERS = {"全部", "文字", "連結", "圖片"};
+    private static final String[] FILTERS = {"全部", "文字", "連結", "圖片", "清單", "私密"};
     private static final int[] RETENTION = {7, 30, 90, 0};
     private static final String[] RETENTION_NAMES = {"7 天", "30 天", "90 天", "永久保留"};
     private static final ExecutorService WORK = Executors.newSingleThreadExecutor();
@@ -77,10 +80,13 @@ public final class MainActivity extends Activity {
     private Vault vault;
     private ClipboardManager clipboard;
     private ClipboardReceipt clipboardReceipt;
+    private static ArticleClipboard copiedArticle;
     private SharedPreferences preferences;
     private LinearLayout root;
     private LinearLayout results;
-    private final LinkPreviewCards linkPreviews = new LinkPreviewCards(this);
+    final LinkPreviewCards linkPreviews = new LinkPreviewCards(this);
+    private final CardImages cardImages = new CardImages(this);
+    MarkdownPreview markdownPreview;
     private TextView listTitle;
     private TextView listCount;
     private List<Vault.Entry> entries = Collections.emptyList();
@@ -143,8 +149,10 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        if (markdownPreview != null) markdownPreview.resumeMedia();
         if (!locked && !workspace.active()) refresh();
         workspace.resumeShelf();
+        if (root != null) root.post(linkPreviews::loadVisible);
         resumePrivateAction();
         workspace.resumeExport();
     }
@@ -160,8 +168,10 @@ public final class MainActivity extends Activity {
     @Override protected void onPause() {
         if (saveBeforeBackground != null) saveBeforeBackground.run();
         resumed = false;
+        if (markdownPreview != null) markdownPreview.pauseMedia();
         foregroundVersion++;
         linkPreviews.background();
+        cardImages.reset();
         if (privateDialog) dismissDialog();
         workspace.hidePrivateDraft();
         super.onPause();
@@ -278,24 +288,34 @@ public final class MainActivity extends Activity {
 
         HorizontalScrollView strip = new HorizontalScrollView(this);
         strip.setHorizontalScrollBarEnabled(false);
+        strip.setFillViewport(true);
         LinearLayout chips = row();
         filters.clear();
+        int chipWidth = dp(48);
+        int chipHeight = dp(48);
         for (int i = 0; i < FILTERS.length; i++) {
             int selected = i;
             Button chip = button(FILTERS[i], surfaceSoft, accent, () -> {
                 filter = selected;
                 render();
             });
-            LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-2, dp(48));
-            layout.rightMargin = dp(6);
-            chips.addView(chip, layout);
+            chip.setSingleLine(true);
+            chip.setPadding(dp(6), 0, dp(6), 0);
+            chipWidth = Math.max(chipWidth, (int) Math.ceil(chip.getPaint().measureText(FILTERS[i])) + dp(12));
+            var font = chip.getPaint().getFontMetrics();
+            chipHeight = Math.max(chipHeight, (int) Math.ceil(font.bottom - font.top) + dp(8));
             filters.add(chip);
+        }
+        for (int i = 0; i < filters.size(); i++) {
+            LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(chipWidth, chipHeight, 1);
+            if (i > 0) layout.setMarginStart(dp(3));
+            chips.addView(filters.get(i), layout);
         }
         strip.addView(chips);
         toolbar.addView(strip, margins(-1, -2, 0, 2));
         LinearLayout page = newPage(toolbar, false);
         ((ScrollView) page.getParent()).setOnScrollChangeListener((view, x, y, oldX, oldY) ->
-                linkPreviews.loadVisible());
+                loadCardPreviews());
 
         LinearLayout listHeader = row();
         listTitle = text("剪輯", 22, ink, true);
@@ -305,7 +325,7 @@ public final class MainActivity extends Activity {
         page.addView(listHeader, margins(-1, -2, 0, 8));
         results = column();
         results.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) ->
-                linkPreviews.loadVisible());
+                loadCardPreviews());
         page.addView(results);
         page.setFocusableInTouchMode(true);
         page.requestFocus();
@@ -395,6 +415,7 @@ public final class MainActivity extends Activity {
         dismissDialog();
         linkPreviews.background();
         linkPreviews.clearCards();
+        cardImages.reset();
         screenVersion++;
         busy = false;
         root = column();
@@ -425,6 +446,7 @@ public final class MainActivity extends Activity {
         }
         listTitle.setText(FILTERS[filter]);
         linkPreviews.clearCards();
+        cardImages.reset();
         results.removeAllViews();
         if (!loaded) {
             listCount.setText("");
@@ -450,7 +472,7 @@ public final class MainActivity extends Activity {
             results.addView(card(entry), margins(-1, -2, 0, 8));
         }
         listCount.setText(count + " 筆");
-        results.post(linkPreviews::loadVisible);
+        results.post(this::loadCardPreviews);
         if (count == 0) {
             TextView message = text(entries.isEmpty() ? "你的剪輯會顯示在這裡。" : "這個篩選條件沒有結果。",
                     15, muted, false);
@@ -460,11 +482,21 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void loadCardPreviews() {
+        linkPreviews.loadVisible();
+        cardImages.loadVisible();
+    }
+
     private boolean matchesFilter(Vault.Entry entry) {
-        return switch (FILTERS[filter]) {
-            case "全部" -> true;
-            case "連結" -> !entry.url().isEmpty();
-            default -> FILTERS[filter].equals(entry.type());
+        String category = FILTERS[filter];
+        if (category.equals("全部")) return true;
+        if (category.equals("私密")) return entry.sensitive();
+        if (entry.sensitive()) return false;
+        String type = entry.type();
+        return switch (category) {
+            case "連結" -> type.equals("網址") || type.equals("影片");
+            case "文字" -> type.equals("Markdown");
+            default -> category.equals(type);
         };
     }
 
@@ -472,15 +504,19 @@ public final class MainActivity extends Activity {
         LinearLayout card = column();
         card.setBackground(panel(18));
         card.setPadding(dp(14), dp(12), dp(14), dp(8));
-        String type = entry.type();
+        String type = entry.sensitive() ? "" : entry.type();
         LinearLayout heading = row();
         heading.addView(iconBadge(entry.sensitive() ? R.drawable.ic_lock : switch (type) {
             case "圖片" -> R.drawable.ic_image;
+            case "清單" -> R.drawable.ic_md_tasks;
+            case "網址" -> R.drawable.ic_link;
+            case "影片" -> R.drawable.ic_video;
+            case "Markdown" -> R.drawable.ic_markdown;
             default -> R.drawable.ic_document;
         }, 34));
 
         LinearLayout details = column();
-        String badge = entry.displayTitle();
+        String badge = entry.displayTitle(type);
         if (entry.pinned()) badge += "  ·  置頂";
         if (!entry.sensitive() && !entry.tag().isEmpty()) badge += "  ·  " + entry.tag();
         TextView cardTitle = text(badge, 13, accent, true);
@@ -505,6 +541,22 @@ public final class MainActivity extends Activity {
         content.setMaxLines(3);
         content.setEllipsize(TextUtils.TruncateAt.END);
         card.addView(content, margins(-1, -2, 10, 9));
+        Checklist.Style style = entry.format().listStyle();
+        if (!entry.sensitive() && style != null) {
+            card.removeView(content);
+            var items = Checklist.items(entry.content());
+            card.addView(ListCards.preview(this, items, style, false, true, null,
+                    (changed, failure) -> changeList(entry, changed, style, failure)),
+                    margins(-1, -2, 8, 4));
+            card.addView(button("編輯清單", surfaceSoft, accent, () -> editList(entry)),
+                    margins(-2, -2, 0, 8));
+        }
+
+        if (!entry.sensitive() && entry.mime().startsWith("image/")) {
+            ImageView thumbnail = cardImages.bind(entry);
+            thumbnail.setOnClickListener(view -> preview(entry));
+            card.addView(thumbnail, margins(-1, dp(128), 0, 8));
+        }
 
         android.widget.FrameLayout linkSlot = new android.widget.FrameLayout(this);
         linkSlot.setVisibility(View.GONE);
@@ -530,7 +582,7 @@ public final class MainActivity extends Activity {
         }
         actions.addView(open);
         actions.addView(pinAction(entry));
-        if (entry.canEditUrl()) {
+        if (entry.canAddToPinbao()) {
             Button add = actionButton("加入", R.drawable.ic_add_pinbao, () -> workspace.pickDraft(entry));
             add.setContentDescription("加入拼報");
             actions.addView(add);
@@ -589,21 +641,25 @@ public final class MainActivity extends Activity {
 
     private record Snapshot(List<Vault.Entry> entries, int days) {}
     private record Capture(String text, Uri uri, String mime, boolean sensitive, boolean fromSelection,
-                           boolean allowGeneralCopy) {
+                           boolean allowGeneralCopy, Article.Copied article) {
         Capture(String text, Uri uri, String mime, boolean sensitive) {
-            this(text, uri, mime, sensitive, false, false);
+            this(text, uri, mime, sensitive, false, false, null);
         }
     }
 
+    private record ArticleClipboard(ClipboardReceipt receipt, Article.Copied article, boolean sensitive) {}
+
     private record ClipboardReceipt(String token, long timestamp, String text, Uri uri) {
-        boolean matches(ClipData clip) {
-            ClipDescription description = clip.getDescription();
+        boolean matches(ClipDescription description) {
+            if (description == null || timestamp <= 0) return false;
             PersistableBundle extras = description.getExtras();
-            if (clip.getItemCount() != 1 || extras == null || timestamp <= 0
-                    || timestamp != description.getTimestamp() || !token.equals(extras.getString(VERIFIED_COPY))) {
-                return false;
-            }
-            return java.util.Objects.equals(text, clipboardText(clip.getItemAt(0)))
+            return extras != null && timestamp == description.getTimestamp()
+                    && token.equals(extras.getString(VERIFIED_COPY));
+        }
+
+        boolean matches(ClipData clip) {
+            return clip.getItemCount() == 1 && matches(clip.getDescription())
+                    && java.util.Objects.equals(text, clipboardText(clip.getItemAt(0)))
                     && java.util.Objects.equals(uri, clip.getItemAt(0).getUri());
         }
     }
@@ -611,6 +667,16 @@ public final class MainActivity extends Activity {
     private static String clipboardText(ClipData.Item item) {
         CharSequence text = item.getText();
         return text == null ? null : text.toString();
+    }
+
+    private ArticleClipboard matchingArticle(String body) {
+        ArticleClipboard article = copiedArticle;
+        if (article == null || !article.article().body().equals(body)) return null;
+        try {
+            return article.receipt().matches(clipboard.getPrimaryClipDescription()) ? article : null;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
     }
 
     private static boolean isImportIntent(Intent intent) {
@@ -629,11 +695,16 @@ public final class MainActivity extends Activity {
             ClipDescription description = clip.getDescription();
             PersistableBundle extras = description.getExtras();
             boolean sensitive = extras != null && extras.getBoolean(SENSITIVE);
-            boolean allowGeneral = sensitive && clipboardReceipt != null && clipboardReceipt.matches(clip);
+            ArticleClipboard article = copiedArticle;
+            if (article != null && !article.receipt().matches(clip)) copiedArticle = article = null;
+            sensitive |= article != null && article.sensitive();
+            boolean allowGeneral = sensitive && (article != null
+                    || (clipboardReceipt != null && clipboardReceipt.matches(clip)));
             if (!allowGeneral) clipboardReceipt = null;
             CharSequence value = item.getText();
             if (value != null && value.length() > 0) {
-                offer(new Capture(value.toString(), null, null, sensitive, false, allowGeneral));
+                offer(new Capture(value.toString(), null, null, sensitive, false, allowGeneral,
+                        article == null ? null : article.article()));
             } else if (isContent(item.getUri())) {
                 String mime = null;
                 for (int i = 0; i < description.getMimeTypeCount(); i++) {
@@ -643,7 +714,7 @@ public final class MainActivity extends Activity {
                         break;
                     }
                 }
-                offer(new Capture(null, item.getUri(), mime, sensitive, false, allowGeneral));
+                offer(new Capture(null, item.getUri(), mime, sensitive, false, allowGeneral, null));
             } else {
                 toast("支援文字、網址與圖片。");
             }
@@ -653,26 +724,70 @@ public final class MainActivity extends Activity {
     }
 
     private void addText() {
-        showTextEditor(null);
+        if (!canAct()) return;
+        String[] types = {"Markdown", "清單", "網址"};
+        show(new AlertDialog.Builder(this).setTitle("新增卡片").setItems(types, (dialog, index) -> {
+            switch (index) {
+                case 0 -> showTextEditor(null);
+                case 1 -> ListCards.edit(this, "", Checklist.Style.TASKS, false, (content, style) ->
+                        saveEditor(() -> { vault.addText(content, style.format, false, ""); return null; }, "已儲存"));
+                case 2 -> editCardUrl("", false, url -> saveEditor(
+                        () -> { vault.addText(url, TextFormat.URL, false, ""); return null; }, "已儲存"));
+            }
+        }).setNegativeButton("取消", null));
+    }
+
+    private void editList(Vault.Entry entry) {
+        if (!canAct()) return;
+        ListCards.edit(this, entry.content(), entry.format().listStyle(), entry.sensitive(), (content, style) ->
+                saveEditor(() -> { vault.updateList(entry, content, style); return null; }, "已更新清單"));
+    }
+
+    private void changeList(Vault.Entry entry, String content, Checklist.Style style, Runnable failure) {
+        run(() -> {
+            vault.updateList(entry, content, style);
+            return new Snapshot(vault.list(), vault.retentionDays());
+        }, snapshot -> {
+            entries = snapshot.entries();
+            retentionDays = snapshot.days();
+            render();
+        }, failure);
     }
 
     private void showTextEditor(Vault.Entry entry) {
         if (busy) return;
         String original = entry == null ? "" : entry.content();
         String primary = entry == null ? "" : entry.url();
-        TextFormat originalFormat = entry == null ? TextFormat.MARKDOWN : entry.format();
+        TextFormat originalFormat = entry == null ? TextFormat.MARKDOWN_CARD : entry.format();
+        TextFormat editedFormat = originalFormat == TextFormat.MARKDOWN_CARD ? originalFormat : TextFormat.MARKDOWN;
         ContentEditor editor = new ContentEditor(this, "輸入 Markdown 內文", original, Vault.MAX_TEXT, true);
+        AtomicReference<ArticleClipboard> verifiedPaste = new AtomicReference<>();
+        if (entry != null) {
+            editor.inlineImages(entry.images());
+        } else {
+            editor.inlineImages(() -> {
+                ArticleClipboard article = matchingArticle(editor.input.getText().toString());
+                if (article != null) verifiedPaste.set(article);
+                return article == null ? new ContentEditor.InlineImages(Collections.emptyMap(), false)
+                        : new ContentEditor.InlineImages(article.article().images(), article.sensitive());
+            });
+        }
         editor.enableReading(() -> {
             String value = editor.input.getText().toString();
             String source = value.trim().isEmpty() ? primary : value;
-            return Article.textMarkdown(source, original.equals(source) ? originalFormat : TextFormat.MARKDOWN);
+            return Article.textMarkdown(source, original.equals(source) ? originalFormat : editedFormat);
         }, entry != null);
         editor.show(entry == null ? "新增文字" : "剪輯內容", true,
                 () -> entry != null && entry.sensitive(), () -> !primary.isEmpty(), value -> {
                     String content = value.trim().isEmpty() ? primary : value;
-                    TextFormat format = original.equals(content) ? originalFormat : TextFormat.MARKDOWN;
+                    TextFormat format = original.equals(content) ? originalFormat : editedFormat;
+                    ArticleClipboard verified = verifiedPaste.get();
+                    // Android may hide clipboard metadata by the time the background save runs.
+                    ArticleClipboard article = verified != null && verified.article().body().equals(content)
+                            ? verified : entry == null ? matchingArticle(content) : null;
                     saveEditor(() -> {
-                        if (entry == null) vault.addText(content, format, false, "");
+                        if (article != null) vault.addCopiedArticle(article.article(), article.sensitive(), "");
+                        else if (entry == null) vault.addText(content, format, false, "");
                         else vault.updateText(entry.id(), content, format);
                         return null;
                     }, entry == null ? "已儲存" : "已更新內容");
@@ -725,7 +840,7 @@ public final class MainActivity extends Activity {
                 CharSequence value = share.getCharSequenceExtra(
                         fromSelection ? Intent.EXTRA_PROCESS_TEXT : Intent.EXTRA_TEXT);
                 if (value != null) {
-                    offer(new Capture(value.toString(), null, null, sensitive, fromSelection, false));
+                    offer(new Capture(value.toString(), null, null, sensitive, fromSelection, false, null));
                     return;
                 }
             } else if (Vault.supportsAttachment(mime)) {
@@ -751,7 +866,9 @@ public final class MainActivity extends Activity {
             return;
         }
         LinearLayout body = dialogBody();
-        String message = capture.uri() != null ? "將附件複製到本機加密資料庫。"
+        String message = capture.article() != null && !capture.article().images().isEmpty()
+                ? "將 Markdown 文章與圖片保存到本機加密資料庫。"
+                : capture.uri() != null ? "將附件複製到本機加密資料庫。"
                 : "將這段文字保存到本機加密資料庫。";
         body.addView(text(message, 16, ink, false));
         CheckBox mask = checkbox("標為私密", capture.sensitive());
@@ -769,6 +886,7 @@ public final class MainActivity extends Activity {
     private void save(Capture capture, boolean sensitive, String description) {
         mutate(() -> {
             if (capture.uri() != null) importAttachment(capture.uri(), capture.mime(), sensitive, description);
+            else if (capture.article() != null) vault.addCopiedArticle(capture.article(), sensitive, description);
             else if (capture.allowGeneralCopy() && !sensitive) vault.addGeneralCopy(capture.text());
             else vault.addText(capture.text(), sensitive, description);
             return null;
@@ -830,8 +948,10 @@ public final class MainActivity extends Activity {
             ClipData clip = entry.attachment()
                     ? new ClipData("剪存附件", new String[]{entry.mime()},
                             new ClipData.Item(AttachmentProvider.uri(this, entry.id())))
-                    : ClipData.newPlainText("剪存", entry.content());
-            writeClipboard(clip, entry.sensitive());
+                    : ClipData.newPlainText("剪存", entry.format().listStyle() == null ? entry.content()
+                            : Checklist.display(Checklist.items(entry.content()), entry.format().listStyle(), true));
+            Article.Copied article = entry.images().isEmpty() ? null : new Article.Copied(entry.content(), entry.images());
+            writeClipboard(clip, entry.sensitive(), article);
             if (Build.VERSION.SDK_INT < 33) toast("已複製到系統剪貼簿。");
         } catch (RuntimeException error) {
             toast("無法複製這筆剪輯。");
@@ -844,55 +964,93 @@ public final class MainActivity extends Activity {
 
     private void openPreview(Vault.Entry entry) {
         if (!entry.attachment()) {
-            showTextEditor(entry);
+            if (entry.format().listStyle() != null) editList(entry);
+            else if (entry.format() == TextFormat.URL) editUrl(entry);
+            else showTextEditor(entry);
             return;
         }
-        int visibleVersion = foregroundVersion;
-        run(() -> previewBitmap(entry), bitmap -> {
-            if (!resumed || (entry.sensitive() && visibleVersion != foregroundVersion)) return;
-            boolean pdf = entry.mime().equals("application/pdf");
-            if (pdf) {
-                LinearLayout body = dialogBody();
-                ImageView image = new ImageView(this);
-                image.setAdjustViewBounds(true);
-                image.setImageBitmap(bitmap);
-                image.setContentDescription("PDF 預覽");
-                body.addView(image, new LinearLayout.LayoutParams(-1, -2));
-                body.addView(text("第 1 頁", 13, muted, false));
-                show(new AlertDialog.Builder(this).setTitle("PDF").setView(body)
-                        .setPositiveButton("關閉", null), entry.sensitive());
-                return;
-            }
+        if (!entry.mime().equals("application/pdf")) {
+            openImageViewer(entry.sensitive(), () -> decodeViewImage(vault.attachmentData(entry.id())));
+            return;
+        }
+        runForeground(() -> previewBitmap(entry), bitmap -> {
+            LinearLayout body = dialogBody();
+            ImageView image = new ImageView(this);
+            image.setAdjustViewBounds(true);
+            image.setImageBitmap(bitmap);
+            image.setContentDescription("PDF 預覽");
+            body.addView(image, new LinearLayout.LayoutParams(-1, -2));
+            body.addView(text("第 1 頁", 13, muted, false));
+            show(new AlertDialog.Builder(this).setTitle("PDF").setView(body)
+                    .setPositiveButton("關閉", null), entry.sensitive());
+        });
+    }
+
+    void openImageViewer(boolean sensitive, Callable<Bitmap> load) {
+        if (!canAct()) return;
+        runForeground(load, bitmap -> {
             ZoomImage image = new ZoomImage(this, bitmap);
-            AlertDialog viewer = show(new AlertDialog.Builder(this).setTitle("圖片預覽").setView(ContentEditor.fillHeight(image))
-                    .setNeutralButton("重設縮放", null).setPositiveButton("關閉", null), entry.sensitive());
+            AlertDialog viewer = show(new AlertDialog.Builder(this).setTitle("圖片預覽")
+                    .setView(ContentEditor.fillHeight(image)).setNeutralButton("重設縮放", null)
+                    .setPositiveButton("關閉", null), sensitive);
             ContentEditor.fullscreen(this, viewer);
             viewer.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> image.reset());
-        }, null);
+        });
     }
 
     private Bitmap previewBitmap(Vault.Entry entry) throws Exception {
         byte[] bytes = vault.attachmentData(entry.id());
-        if (entry.mime().equals("application/pdf")) {
-            try (ParcelFileDescriptor fd = AttachmentProvider.seekable(this, bytes);
+        try (ParcelFileDescriptor fd = AttachmentProvider.seekable(this, bytes);
                  PdfRenderer renderer = new PdfRenderer(fd);
                  PdfRenderer.Page page = renderer.openPage(0)) {
-                double factor = 900.0 / Math.max(page.getWidth(), page.getHeight());
-                int width = Math.max(1, (int) (page.getWidth() * factor));
-                int height = Math.max(1, (int) (page.getHeight() * factor));
-                Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                bitmap.eraseColor(Color.WHITE);
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
-                return bitmap;
+            double factor = 900.0 / Math.max(page.getWidth(), page.getHeight());
+            int width = Math.max(1, (int) (page.getWidth() * factor));
+            int height = Math.max(1, (int) (page.getHeight() * factor));
+            Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            bitmap.eraseColor(Color.WHITE);
+            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+            return bitmap;
+        } finally {
+            Arrays.fill(bytes, (byte) 0);
+        }
+    }
+
+    Bitmap loadCardImage(String id) throws Exception {
+        return decodeImage(vault.attachmentData(id), 480);
+    }
+
+    Map<String, byte[]> previewImages(Map<String, Vault.ImageRef> images) {
+        var result = new HashMap<String, byte[]>();
+        for (var item : images.entrySet()) {
+            if (Thread.currentThread().isInterrupted()) break;
+            try {
+                Bitmap bitmap = decodeImage(vault.inlineImage(item.getValue()), 480);
+                try {
+                    var encoded = new java.io.ByteArrayOutputStream();
+                    if (bitmap.compress(Build.VERSION.SDK_INT >= 30 ? Bitmap.CompressFormat.WEBP_LOSSY
+                            : Bitmap.CompressFormat.WEBP, 82, encoded)) result.put(item.getKey(), encoded.toByteArray());
+                } finally {
+                    bitmap.recycle();
+                }
+            } catch (Exception ignored) {
+                // A missing image leaves the Markdown's alternate text readable.
             }
         }
+        return result;
+    }
+
+    Bitmap decodeViewImage(byte[] bytes) throws Vault.Limit {
+        return decodeImage(bytes, 2400);
+    }
+
+    private Bitmap decodeImage(byte[] bytes, int limit) throws Vault.Limit {
         try {
             return ImageDecoder.decodeBitmap(ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes)),
                     (decoder, info, source) -> {
                         android.util.Size size = info.getSize();
                         int longest = Math.max(size.getWidth(), size.getHeight());
-                        if (longest > 2400) {
-                            float ratio = 2400f / longest;
+                        if (longest > limit) {
+                            float ratio = (float) limit / longest;
                             decoder.setTargetSize(Math.max(1, Math.round(size.getWidth() * ratio)),
                                     Math.max(1, Math.round(size.getHeight() * ratio)));
                         }
@@ -909,7 +1067,9 @@ public final class MainActivity extends Activity {
         if (busy) return;
         ArrayList<String> options = new ArrayList<>(Arrays.asList("標題與標籤", "刪除"));
         if (entry.canEditUrl()) options.add("編輯網址");
-        if (entry.sensitive() && !entry.attachment()) options.add("預覽內文連結");
+        if (entry.sensitive() && !entry.attachment() && LinkPreviewCards.supports(entry.format())) {
+            options.add("預覽內文連結");
+        }
         show(new AlertDialog.Builder(this).setTitle("剪輯選項")
                 .setItems(options.toArray(new String[0]), (d, which) -> {
                     switch (options.get(which)) {
@@ -923,7 +1083,27 @@ public final class MainActivity extends Activity {
                 }));
     }
 
+    void editCardUrl(String value, boolean sensitive, Consumer<String> save) {
+        ContentEditor editor = new ContentEditor(this, "HTTP 或 HTTPS 網址", value, Vault.MAX_LINK, false);
+        editor.input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_URI
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        editor.show("網址", false, () -> sensitive, url -> {
+            String trimmed = url.trim();
+            if (!Vault.isWebLink(trimmed)) {
+                editor.input.setError("請輸入有效的 HTTP 或 HTTPS 網址");
+                return;
+            }
+            save.accept(trimmed);
+        });
+    }
+
     private void editUrl(Vault.Entry entry) {
+        if (entry.format() == TextFormat.URL) {
+            editCardUrl(entry.url(), entry.sensitive(), url -> saveEditor(
+                    () -> { vault.updateUrl(entry.id(), url); return null; }, "已更新網址"));
+            return;
+        }
         ContentEditor editor = new ContentEditor(this, "主要網址（留空可清除）", entry.url(), Vault.MAX_LINK, false);
         editor.input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
                 | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
@@ -1189,27 +1369,29 @@ public final class MainActivity extends Activity {
         return resumed && !locked && !busy;
     }
 
-    void copyArticle(String title, String body, boolean sensitive) {
+    void copyArticle(String title, Article.Copied article, boolean sensitive) {
         try {
-            ClipData clip = ClipData.newPlainText(title, body);
-            writeClipboard(clip, sensitive);
+            ClipData clip = ClipData.newPlainText(title, article.body());
+            writeClipboard(clip, sensitive, article);
             if (Build.VERSION.SDK_INT < 33) toast("已複製文章文字。");
         } catch (RuntimeException error) {
             toast("文章過長，請改用匯出。");
         }
     }
 
-    private void writeClipboard(ClipData clip, boolean sensitive) {
+    private void writeClipboard(ClipData clip, boolean sensitive, Article.Copied article) {
         clipboardReceipt = null;
-        String token = sensitive ? java.util.UUID.randomUUID().toString() : "";
-        if (sensitive) {
+        copiedArticle = null;
+        boolean track = sensitive || article != null;
+        String token = track ? java.util.UUID.randomUUID().toString() : "";
+        if (track) {
             PersistableBundle options = new PersistableBundle();
-            options.putBoolean(SENSITIVE, true);
+            if (sensitive) options.putBoolean(SENSITIVE, true);
             options.putString(VERIFIED_COPY, token);
             clip.getDescription().setExtras(options);
         }
         clipboard.setPrimaryClip(clip);
-        if (!sensitive) return;
+        if (!track) return;
 
         // A platform timestamp ties the receipt to this write even if an app reuses the extras.
         try {
@@ -1217,7 +1399,9 @@ public final class MainActivity extends Activity {
             PersistableBundle extras = stored == null ? null : stored.getExtras();
             if (extras != null && token.equals(extras.getString(VERIFIED_COPY))) {
                 ClipData.Item item = clip.getItemAt(0);
-                clipboardReceipt = new ClipboardReceipt(token, stored.getTimestamp(), clipboardText(item), item.getUri());
+                ClipboardReceipt receipt = new ClipboardReceipt(token, stored.getTimestamp(), clipboardText(item), item.getUri());
+                if (sensitive) clipboardReceipt = receipt;
+                if (article != null) copiedArticle = new ArticleClipboard(receipt, article, sensitive);
             }
         } catch (RuntimeException ignored) {
             // The system already holds the sensitive clip; it can still be captured as private.
@@ -1305,6 +1489,10 @@ public final class MainActivity extends Activity {
 
     AlertDialog show(AlertDialog.Builder builder, boolean sensitive) {
         return show(builder, sensitive, () -> {});
+    }
+
+    void protectDialog(AlertDialog shown) {
+        if (dialog == shown) privateDialog = true;
     }
 
     void keepPreviewWhileBackgrounded() {

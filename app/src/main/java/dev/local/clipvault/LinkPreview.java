@@ -94,6 +94,10 @@ final class LinkPreview {
         }
     }
 
+    static Bitmap loadInlineImage(URI url) {
+        return loadThumbnail(url, System.nanoTime() + TimeUnit.SECONDS.toNanos(12));
+    }
+
     static Metadata metadata(byte[] html, String contentType, URI url) throws IOException {
         Matcher charset = CHARSET.matcher(contentType);
         String encoding = null;

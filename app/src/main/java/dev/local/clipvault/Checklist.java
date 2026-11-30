@@ -11,6 +11,20 @@ final class Checklist {
 
     record Item(String text, boolean checked) {}
 
+    enum Style {
+        ORDERED("有序", TextFormat.LIST_ORDERED),
+        BULLETS("無序", TextFormat.LIST_BULLETS),
+        TASKS("待辦", TextFormat.LIST_TASKS);
+
+        final String label;
+        final TextFormat format;
+
+        Style(String label, TextFormat format) {
+            this.label = label;
+            this.format = format;
+        }
+    }
+
     private Checklist() {}
 
     static List<Item> items(String content) {
@@ -50,5 +64,28 @@ final class Checklist {
             text.append(item.text());
         }
         return text.toString();
+    }
+
+    static List<Item> literalItems(String content) {
+        ArrayList<Item> result = new ArrayList<>();
+        for (String row : content.split("\\R")) {
+            String text = row.trim();
+            if (!text.isEmpty()) result.add(new Item(text, false));
+        }
+        return result;
+    }
+
+    static String display(List<Item> items, Style style, boolean markdown) {
+        if (style == Style.TASKS) return render(items, markdown);
+        StringBuilder output = new StringBuilder();
+        for (int index = 0; index < items.size(); index++) {
+            if (index > 0) output.append('\n');
+            if (style == Style.ORDERED) output.append(index + 1).append(". ");
+            else output.append(markdown ? "- " : "• ");
+            String label = items.get(index).text();
+            if (markdown && label.startsWith("[") && MARKER.matcher(label).matches()) output.append('\\');
+            output.append(label);
+        }
+        return output.toString();
     }
 }
