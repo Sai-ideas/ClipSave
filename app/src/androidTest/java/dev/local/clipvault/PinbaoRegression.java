@@ -148,6 +148,21 @@ public final class PinbaoRegression extends Instrumentation {
                 for (int length; (length = zip.read(buffer)) != -1;) extracted.write(buffer, 0, length);
                 check(java.util.Arrays.equals(extracted.toByteArray(), bytes.toByteArray()), "ZIP includes its inline image");
             }
+
+            onMain(() -> dialog(activity).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+            await(() -> onMain(activity::hasWindowFocus), "clip list focused after closing the article");
+            runOnMainSync(() -> activity.copyArticle("私密拼報", new Article.Copied(body, saved.images()), true));
+            onMain(() -> action(activity, "新增文字").performClick());
+            onMain(() -> choose(dialog(activity).getListView(), "Markdown"));
+            runOnMainSync(() -> {
+                editInput(activity).setText(body);
+                described(dialogRoot(activity), "預覽").performClick();
+            });
+            await(() -> onMain(() -> activity.markdownPreview != null), "manually pasted article opens its reader");
+            MarkdownPreview pasted = onMain(() -> activity.markdownPreview);
+            await(() -> previewHas(pasted, "Array.from(document.images).some(i => i.naturalWidth === 20)"
+                    + " && mediaCards[0].manual === '1' && mediaCards[0].state === 'new' && !mediaCards[0].load.hidden"),
+                    "manually pasted private article keeps local images and waits for consent before loading remote images");
         } finally {
             runOnMainSync(activity::finish);
             for (Draft stored : vault.drafts()) {

@@ -23,6 +23,8 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 final class ContentEditor {
+    record InlineImages(Map<String, Vault.ImageRef> references, boolean sensitive) {}
+
     final LinearLayout body;
     final EditText input;
     private final MainActivity activity;
@@ -36,7 +38,7 @@ final class ContentEditor {
     private AlertDialog dialog;
     private boolean startReading;
     private boolean sensitive;
-    private Supplier<Map<String, Vault.ImageRef>> images = Collections::emptyMap;
+    private Supplier<InlineImages> images = () -> new InlineImages(Collections.emptyMap(), false);
 
     ContentEditor(MainActivity activity, String hint, String original, int limit, boolean multiline) {
         this.activity = activity;
@@ -54,9 +56,11 @@ final class ContentEditor {
         body.addView(content, new LinearLayout.LayoutParams(-1, multiline ? 0 : -2, multiline ? 1 : 0));
     }
 
-    void inlineImages(Map<String, Vault.ImageRef> images) { this.images = () -> images; }
+    void inlineImages(Map<String, Vault.ImageRef> images) {
+        this.images = () -> new InlineImages(images, false);
+    }
 
-    void inlineImages(Supplier<Map<String, Vault.ImageRef>> images) { this.images = images; }
+    void inlineImages(Supplier<InlineImages> images) { this.images = images; }
 
     void enableReading(Supplier<String> source, boolean initiallyReading) {
         readingSource = source;
@@ -162,9 +166,10 @@ final class ContentEditor {
                 complete.accept(true);
             });
             content.addView(preview.container(), new FrameLayout.LayoutParams(-1, -1));
-            Map<String, Vault.ImageRef> localImages = images.get();
-            preview.render(source, () -> activity.previewImages(Article.keepImages(source, localImages)),
-                    position -> editable, sensitive);
+            InlineImages localImages = images.get();
+            if (localImages.sensitive()) activity.protectDialog(dialog);
+            preview.render(source, () -> activity.previewImages(Article.keepImages(source, localImages.references())),
+                    position -> editable, sensitive || localImages.sensitive());
         } else if (!reading) {
             closePreview();
         }

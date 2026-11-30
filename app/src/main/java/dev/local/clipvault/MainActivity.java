@@ -751,7 +751,8 @@ public final class MainActivity extends Activity {
         } else {
             editor.inlineImages(() -> {
                 ArticleClipboard article = matchingArticle(editor.input.getText().toString());
-                return article == null || article.sensitive() ? Collections.emptyMap() : article.article().images();
+                return article == null ? new ContentEditor.InlineImages(Collections.emptyMap(), false)
+                        : new ContentEditor.InlineImages(article.article().images(), article.sensitive());
             });
         }
         editor.enableReading(() -> {
@@ -1468,6 +1469,10 @@ public final class MainActivity extends Activity {
 
     AlertDialog show(AlertDialog.Builder builder, boolean sensitive) {
         return show(builder, sensitive, () -> {});
+    }
+
+    void protectDialog(AlertDialog shown) {
+        if (dialog == shown) privateDialog = true;
     }
 
     void keepPreviewWhileBackgrounded() {
