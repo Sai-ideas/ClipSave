@@ -39,12 +39,14 @@ public final class PinbaoRegression extends Instrumentation {
     private boolean contentOnly;
     private boolean linksOnly;
     private boolean cardsOnly;
+    private boolean markdownMediaOnly;
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
         contentOnly = arguments != null && "content".equals(arguments.getString("scope"));
         linksOnly = arguments != null && "links".equals(arguments.getString("scope"));
         cardsOnly = arguments != null && "cards".equals(arguments.getString("scope"));
+        markdownMediaOnly = arguments != null && "markdown-media".equals(arguments.getString("scope"));
         start();
     }
 
@@ -52,7 +54,7 @@ public final class PinbaoRegression extends Instrumentation {
         Bundle report = new Bundle();
         try {
             Vault vault = Vault.get(getTargetContext());
-            if (!contentOnly && !linksOnly && !cardsOnly) {
+            if (!contentOnly && !linksOnly && !cardsOnly && !markdownMediaOnly) {
                 checklist();
                 arrangement();
                 privacy(vault, UUID.randomUUID().toString());
@@ -60,12 +62,13 @@ public final class PinbaoRegression extends Instrumentation {
                 reorder(vault, UUID.randomUUID().toString());
                 workspace(vault, UUID.randomUUID().toString());
             }
-            if (!linksOnly && !cardsOnly) contentEditing(vault, UUID.randomUUID().toString());
-            if (!cardsOnly) linkPreviews(vault, UUID.randomUUID().toString());
-            if (!linksOnly) sharedCards(vault, UUID.randomUUID().toString());
+            if (!linksOnly && !cardsOnly && !markdownMediaOnly) contentEditing(vault, UUID.randomUUID().toString());
+            if (!cardsOnly && !markdownMediaOnly) linkPreviews(vault, UUID.randomUUID().toString());
+            if (!linksOnly && !markdownMediaOnly) sharedCards(vault, UUID.randomUUID().toString());
+            if (!linksOnly && !cardsOnly) markdownMedia(vault, UUID.randomUUID().toString());
             var config = getTargetContext().getResources().getConfiguration();
             int dpi = getTargetContext().getResources().getDisplayMetrics().densityDpi;
-            String suite = cardsOnly ? "shared cards" : linksOnly ? "URL and video preview"
+            String suite = markdownMediaOnly ? "Markdown media" : cardsOnly ? "shared cards" : linksOnly ? "URL and video preview"
                     : (contentOnly ? "" : "Pinbao, ") + "content editing, previews, and shared cards";
             report.putString("stream", "PASS " + suite + " at " + config.screenWidthDp
                     + "dp, font scale " + config.fontScale + ", density " + dpi + "dpi\n");
@@ -73,6 +76,79 @@ public final class PinbaoRegression extends Instrumentation {
         } catch (Throwable error) {
             report.putString("stream", android.util.Log.getStackTraceString(error));
             finish(Activity.RESULT_CANCELED, report);
+        }
+    }
+
+    private void markdownMedia(Vault vault, String marker) throws Exception {
+        String webUrl = "https://127.0.0.1/" + marker;
+        String videoUrl = "https://youtu.be/M7lc1UVf-VE";
+        String body = "# " + marker + "\n\n[網站] (" + webUrl + ")\n\n[查看網站](" + webUrl + ")\n\n"
+                + ("本文內的 [連結](" + webUrl + ") 照常顯示。\n\n").repeat(22)
+                + "```\n" + videoUrl + "\n```\n\n" + videoUrl;
+        Vault.Entry note = vault.addText(body, "", TextFormat.MARKDOWN_CARD, false, "");
+        Vault.Entry website = vault.addText("[網站](" + webUrl + ")", "", TextFormat.MARKDOWN_CARD, false, "");
+        Vault.Entry video = vault.addText(videoUrl, videoUrl, TextFormat.URL, false, "");
+        Draft draft = vault.createDraft("Markdown 媒體 " + marker);
+        vault.addDraftClips(draft.id(), List.of(note.id(), website.id(), video.id()), false);
+        MainActivity activity = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        try {
+            await(() -> onMain(() -> activity.canAct() && named(root(activity), body) != null), "Markdown clip is visible");
+            check(note.type().equals("Markdown") && website.type().equals("網址") && video.type().equals("影片"),
+                    "only standalone links determine the card label");
+            check(onMain(() -> named(root(activity), "網址") != null && named(root(activity), "影片") != null),
+                    "both labels are visible in the clip list");
+            onMain(() -> named(root(activity), body).performClick());
+            await(() -> onMain(() -> activity.markdownPreview != null), "clip opens its Markdown reader");
+            MarkdownPreview reader = onMain(() -> activity.markdownPreview);
+            await(() -> previewHas(reader, "mediaCards.length === 2 && mediaCards[0].state === 'failed'"
+                    + " && mediaCards[1].state === 'new'"), "only the visible website preview loads automatically");
+            await(() -> previewHas(reader, "mediaCards[0].box.previousElementSibling.querySelector('a').href === '" + webUrl
+                    + "' && document.querySelector('pre').textContent.includes('" + videoUrl + "')"),
+                    "original link is usable after failure and code stays literal");
+
+            String play = "mediaCards[1].toggle";
+            await(() -> onMain(reader::hasWindowFocus), "Markdown reader accepts touch");
+            Point position = webPoint(reader, play);
+            await(() -> previewHas(reader, "(() => { const b = " + play + ".getBoundingClientRect(); return "
+                    + "document.elementFromPoint(b.left + b.width/2, b.top + b.height/2) === " + play + "; })()"),
+                    "play link is in the visible Markdown viewport");
+            runOnMainSync(() -> reader.evaluateJavascript("document.addEventListener('click', event => "
+                    + "{ document.body.dataset.mediaTap = String(event.target === " + play + "); }, {once:true})", null));
+            long down = SystemClock.uptimeMillis();
+            dragEvent(down, MotionEvent.ACTION_DOWN, position);
+            SystemClock.sleep(60);
+            dragEvent(down, MotionEvent.ACTION_UP, position);
+            await(() -> previewHas(reader, "document.body.dataset.mediaTap === 'true'"), "touch reaches the play link");
+            await(() -> onMain(() -> {
+                View player = described(reader.container(), "YouTube 內嵌播放器");
+                return player != null && player.isShown() && player.getWidth() > 0 && player.getHeight() > 0;
+            }), "inline Markdown player is visible in the article");
+            android.webkit.WebView player = onMain(() ->
+                    (android.webkit.WebView) described(reader.container(), "YouTube 內嵌播放器"));
+            await(() -> previewHas(player, "document.querySelector('iframe').src.includes('/embed/M7lc1UVf-VE')"),
+                    "the visible player embeds the selected video");
+            onMain(() -> described(dialogRoot(activity), "編輯").performClick());
+            await(() -> onMain(() -> !player.isAttachedToWindow() && body.contentEquals(editInput(activity).getText())),
+                    "return to editing destroys player and preserves original source");
+            onMain(() -> dialog(activity).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+            onMain(() -> action(activity, "拼報").performClick());
+            await(() -> onMain(() -> activity.canAct() && named(root(activity), draft.title()) != null), "media Pinbao shelf");
+            onMain(() -> button((View) named(root(activity), draft.title()).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> activity.canAct() && action(activity, "預覽全文") != null), "media Pinbao workspace");
+            check(onMain(() -> named(root(activity), "網址") != null && named(root(activity), "影片") != null),
+                    "both labels are visible in Pinbao");
+            onMain(() -> action(activity, "預覽全文").performClick());
+            await(() -> onMain(() -> activity.markdownPreview != null), "Pinbao opens its Markdown reader");
+            MarkdownPreview article = onMain(() -> activity.markdownPreview);
+            await(() -> previewHas(article, "mediaCards.length === 4 && mediaCards[0].state === 'failed'"),
+                    "Pinbao uses the same rule for standalone links");
+        } finally {
+            runOnMainSync(activity::finish);
+            vault.deleteDraft(vault.draft(draft.id()));
+            vault.delete(note.id());
+            vault.delete(website.id());
+            vault.delete(video.id());
         }
     }
 

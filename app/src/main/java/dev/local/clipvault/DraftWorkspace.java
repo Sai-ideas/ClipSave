@@ -569,11 +569,22 @@ final class DraftWorkspace {
         Runnable toggleFold = () -> saveDraft(draft, draft.toggleBlock(index));
 
         Draft.Block.Kind kind = block.kind();
+        java.net.URI standalone = kind == Draft.Block.Kind.TEXT || kind == Draft.Block.Kind.WEB
+                ? Article.standaloneWebLink(block.content(), block.format()) : null;
         Button fold = null;
         if (!reading) {
             String type = block.image() ? "圖片" : block.listStyle() != null ? "清單" : kind.label;
+            if (block.format() == TextFormat.MARKDOWN_CARD) type = "Markdown";
+            if (standalone != null) type = Article.webCardLabel(standalone);
             LinearLayout header = activity.row();
             Button handle = dragTitle(type, "排序卡片，" + type + "，可拖曳或點按排序", order);
+            if (type.equals("影片") || type.equals("網址")) {
+                Drawable icon = activity.getDrawable(type.equals("影片") ? R.drawable.ic_video : R.drawable.ic_link).mutate();
+                int size = activity.dp(16);
+                icon.setBounds(0, 0, size, size);
+                icon.setTint(muted);
+                handle.setCompoundDrawablesRelative(handle.getCompoundDrawablesRelative()[0], null, icon, null);
+            }
             handle.setEnabled(editing);
             header.addView(handle, new LinearLayout.LayoutParams(0, -2, 1));
             if (editing) {
@@ -625,15 +636,13 @@ final class DraftWorkspace {
         body.addView(content, activity.margins(-1, -2, 0, 0));
         item.addView(body, activity.margins(-1, -2, reading ? 0 : 4, 0));
         if (!selecting && (kind == Draft.Block.Kind.TEXT || kind == Draft.Block.Kind.WEB)
-                && !block.image() && LinkPreviewCards.supports(block.format())) {
+                && !block.image() && LinkPreviewCards.previewUrl(block.content(), block.format()) != null) {
             android.widget.FrameLayout slot = new android.widget.FrameLayout(activity);
             slot.setVisibility(View.GONE);
             item.addView(slot, activity.margins(-1, -2, 6, 0));
             if (draft.sensitive()) {
-                if (Article.firstWebLink(block.content(), block.format()) != null) {
-                    item.addView(activity.toolbarControl("預覽內文連結", "預覽私密內文連結", () ->
-                            activity.linkPreviews.revealPrivate(slot, block.content(), block.format())));
-                }
+                item.addView(activity.toolbarControl("預覽內文連結", "預覽私密內文連結", () ->
+                        activity.linkPreviews.revealPrivate(slot, block.content(), block.format())));
             } else {
                 activity.linkPreviews.bind(slot, block.content(), block.format());
             }
@@ -972,16 +981,16 @@ final class DraftWorkspace {
             MarkdownPreview preview = new MarkdownPreview(activity, activity::openLink,
                     (position, checked, complete) -> togglePreviewTask(draft.id(), article.text(),
                             position, checked, complete));
-            android.widget.FrameLayout content = ContentEditor.fillHeight(preview);
+            android.widget.FrameLayout content = ContentEditor.fillHeight(preview.container());
             content.setPadding(activity.dp(18), 0, activity.dp(18), 0);
             AlertDialog dialog = activity.show(new AlertDialog.Builder(activity).setTitle("文章預覽")
                     .setView(content).setPositiveButton("關閉", null), draft.sensitive(), () -> {
-                        content.removeView(preview);
+                        content.removeView(preview.container());
                         preview.destroy();
                     });
             ContentEditor.fullscreen(activity, dialog);
             if (!draft.sensitive()) activity.keepPreviewWhileBackgrounded();
-            preview.render(article.text().source(), article.images(), article.text()::canToggle);
+            preview.render(article.text().source(), article.images(), article.text()::canToggle, draft.sensitive());
         });
     }
 

@@ -1,6 +1,5 @@
 package dev.local.clipvault;
 
-import android.content.Context;
 import android.graphics.Color;
 import android.net.Uri;
 import android.util.Base64;
@@ -14,6 +13,7 @@ import org.commonmark.ext.autolink.AutolinkExtension;
 import org.commonmark.ext.task.list.items.TaskListItemMarker;
 import org.commonmark.ext.task.list.items.TaskListItemsExtension;
 import org.commonmark.node.AbstractVisitor;
+import org.commonmark.node.Document;
 import org.commonmark.node.Image;
 import org.commonmark.node.ListItem;
 import org.commonmark.node.Node;
@@ -24,6 +24,8 @@ import org.commonmark.parser.Parser;
 import org.commonmark.renderer.NodeRenderer;
 import org.commonmark.renderer.html.HtmlRenderer;
 
+import java.net.URI;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -38,7 +40,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.function.Consumer;
 import java.util.function.IntPredicate;
-import java.util.function.Supplier;
 
 final class MarkdownPreview extends WebView {
     private static final List<Extension> EXTENSIONS =
@@ -73,14 +74,20 @@ final class MarkdownPreview extends WebView {
     }
 
     private Future<?> pendingRender;
+    private final MainActivity activity;
+    private final MarkdownMedia media;
     private int renderVersion;
     private boolean destroyed;
     private String taskToken;
     private Set<Integer> taskPositions = Collections.emptySet();
 
     @android.annotation.SuppressLint("SetJavaScriptEnabled")
-    MarkdownPreview(Context context, Consumer<String> openLink, TaskToggle toggle) {
-        super(context);
+    MarkdownPreview(MainActivity activity, Consumer<String> openLink, TaskToggle toggle) {
+        super(activity);
+        this.activity = activity;
+        media = new MarkdownMedia(activity, this);
+        activity.linkPreviews.stopPlaying();
+        activity.markdownPreview = this;
         setBackgroundColor(Color.TRANSPARENT);
         getSettings().setBlockNetworkLoads(true);
         getSettings().setCacheMode(WebSettings.LOAD_NO_CACHE);
@@ -94,10 +101,26 @@ final class MarkdownPreview extends WebView {
                 if (destroyed || !request.isForMainFrame() || !request.hasGesture()) return true;
                 Uri target = request.getUrl();
                 if (TASK_SCHEME.equals(target.getScheme())) changeTask(target, toggle);
+                else if (MarkdownMedia.SCHEME.equals(target.getScheme())) media.navigate(target);
                 else if (Vault.isWebLink(target.toString())) openLink.accept(target.toString());
                 return true;
             }
+
+            @Override public void onPageFinished(WebView view, String url) {
+                if (!destroyed && activity.canAct()) media.resume();
+            }
         });
+    }
+
+    android.widget.FrameLayout container() { return media.container(); }
+
+    void pauseMedia() { media.pause(); }
+
+    void resumeMedia() { media.resume(); }
+
+    @Override protected void onScrollChanged(int left, int top, int previousLeft, int previousTop) {
+        super.onScrollChanged(left, top, previousLeft, previousTop);
+        if (media != null) media.schedule();
     }
 
     private void changeTask(Uri target, TaskToggle toggle) {
@@ -117,17 +140,16 @@ final class MarkdownPreview extends WebView {
         });
     }
 
-    void render(String source, Map<String, byte[]> localImages, IntPredicate editable) {
-        Context context = getContext();
-        String ink = css(context.getColor(R.color.vault_text));
-        String accent = css(context.getColor(R.color.vault_accent));
-        String panel = css(context.getColor(R.color.vault_surface_soft));
+    void render(String source, Map<String, byte[]> localImages, IntPredicate editable, boolean sensitive) {
+        String ink = css(activity.getColor(R.color.vault_text));
+        String accent = css(activity.getColor(R.color.vault_accent));
+        String panel = css(activity.getColor(R.color.vault_surface_soft));
         String token = UUID.randomUUID().toString();
         String head = "<!doctype html><html><head><meta charset=\"utf-8\">"
                 + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
                 + "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; "
                 + "style-src 'unsafe-inline'; img-src data:; script-src 'nonce-" + token + "'\">"
-                + "<style>body{font:1rem/1.6 sans-serif;margin:8px 4px;overflow-wrap:anywhere;color:" + ink + "}"
+                + "<style>body{--panel:" + panel + ";font:1rem/1.6 sans-serif;margin:8px 4px;overflow-wrap:anywhere;color:" + ink + "}"
                 + "pre,blockquote{background:" + panel + ";padding:.7em 1em;margin:1em 0}"
                 + "pre{overflow:auto}blockquote{border-inline-start:3px solid " + accent + "}"
                 + "a{color:" + accent + "}code{font-family:monospace}img{max-width:100%;height:auto}"
@@ -139,24 +161,30 @@ final class MarkdownPreview extends WebView {
                 + "li." + TASK_CLASS + ">input,li." + TASK_CLASS + ">p:first-child>input{"
                 + "position:absolute;left:-1.25em;top:.35em;font:inherit;width:.9em;height:.9em;margin:0}"
                 + "input[data-task]{cursor:pointer;accent-color:" + accent + "}"
-                + "</style></head><body>";
+                + MarkdownMedia.STYLE + "</style></head><body>";
         int version = ++renderVersion;
         taskToken = null;
+        media.pause();
         if (pendingRender != null) pendingRender.cancel(true);
         pendingRender = RENDERING.submit(() -> {
             String markup;
             Set<Integer> positions = new HashSet<>();
+            List<URI> links = new ArrayList<>();
             try {
-                markup = renderer(localImages, token, source, editable, positions).render(parseForPreview(source));
+                markup = renderer(localImages, token, source, editable, positions, links, sensitive)
+                        .render(parseForPreview(source));
             } catch (RuntimeException | StackOverflowError error) {
                 markup = "<p>無法預覽這段 Markdown。可以返回查看原文。</p>";
                 positions.clear();
+                links.clear();
             }
-            String html = head + markup + "<script nonce=\"" + token + "\">" + TASK_SCRIPT + "</script></body></html>";
+            String html = head + markup + "<script nonce=\"" + token + "\">" + TASK_SCRIPT
+                    + (links.isEmpty() ? "" : MarkdownMedia.SCRIPT) + "</script></body></html>";
             post(() -> {
                 if (!destroyed && version == renderVersion) {
                     taskToken = token;
                     taskPositions = positions;
+                    media.setPage(token, links, sensitive);
                     loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
                 }
             });
@@ -165,12 +193,15 @@ final class MarkdownPreview extends WebView {
 
     @Override public void destroy() {
         destroyed = true;
+        media.pause();
+        container().removeView(this);
+        if (activity.markdownPreview == this) activity.markdownPreview = null;
         if (pendingRender != null) pendingRender.cancel(true);
         super.destroy();
     }
 
     static String renderMarkup(String source) {
-        return renderer(Collections.emptyMap(), "", source, ignored -> false, Collections.emptySet())
+        return renderer(Collections.emptyMap(), "", source, ignored -> false, Collections.emptySet(), null, false)
                 .render(parseForPreview(source));
     }
 
@@ -210,7 +241,8 @@ final class MarkdownPreview extends WebView {
     }
 
     private static HtmlRenderer renderer(Map<String, byte[]> images, String token, String source,
-                                         IntPredicate editable, Set<Integer> positions) {
+                                         IntPredicate editable, Set<Integer> positions, List<URI> links,
+                                         boolean sensitive) {
         Map<String, String> encoded = new HashMap<>();
         return HtmlRenderer.builder().escapeHtml(true).sanitizeUrls(true)
                 .nodeRendererFactory(context -> new NodeRenderer() {
@@ -239,6 +271,16 @@ final class MarkdownPreview extends WebView {
                 .attributeProviderFactory(context -> (node, tag, attributes) -> {
                     if (node instanceof ListItem item && tag.equals("li") && hasTaskMarker(item)) {
                         attributes.merge("class", TASK_CLASS, (existing, task) -> existing + " " + task);
+                    }
+                    if (links != null && node instanceof Paragraph && node.getParent() instanceof Document
+                            && tag.equals("p")) {
+                        URI url = Article.standaloneWebLink(node);
+                        if (url != null) {
+                            String video = LinkPreview.youtubeId(url);
+                            attributes.put("data-media", token + "/" + links.size() + "/" + video
+                                    + "/" + (sensitive ? "1" : ""));
+                            links.add(url);
+                        }
                     }
                     if (!(node instanceof Image image) || !tag.equals("img")) return;
                     String destination = image.getDestination();

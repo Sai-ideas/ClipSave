@@ -52,8 +52,10 @@ final class Vault {
         String type() {
             if (mime.equals("application/pdf")) return "PDF";
             if (mime.startsWith("image/")) return "圖片";
-            if (format == TextFormat.URL) return "網址";
-            return format.listStyle() != null ? "清單" : "Markdown";
+            if (format.listStyle() != null) return "清單";
+            URI destination = Article.standaloneWebLink(content, format);
+            if (destination != null) return Article.webCardLabel(destination);
+            return format == TextFormat.URL ? "網址" : "Markdown";
         }
 
         boolean canAddToPinbao() { return !attachment() || supportsAttachment(mime); }
@@ -63,7 +65,13 @@ final class Vault {
         String displayTitle() {
             if (!title.isEmpty()) return title;
             if (sensitive) return "****";
-            return type().equals("PDF") ? "附件" : type();
+            return displayTitle(type());
+        }
+
+        String displayTitle(String type) {
+            if (!title.isEmpty()) return title;
+            if (sensitive) return "****";
+            return type.equals("PDF") ? "附件" : type;
         }
 
         Entry withOptions(boolean pin, boolean star, String label, String description) {

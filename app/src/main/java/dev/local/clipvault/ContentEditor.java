@@ -34,6 +34,7 @@ final class ContentEditor {
     private Supplier<String> readingSource;
     private AlertDialog dialog;
     private boolean startReading;
+    private boolean sensitive;
 
     ContentEditor(MainActivity activity, String hint, String original, int limit, boolean multiline) {
         this.activity = activity;
@@ -154,8 +155,8 @@ final class ContentEditor {
                 }
                 complete.accept(true);
             });
-            content.addView(preview, new FrameLayout.LayoutParams(-1, -1));
-            preview.render(source, Collections.emptyMap(), position -> editable);
+            content.addView(preview.container(), new FrameLayout.LayoutParams(-1, -1));
+            preview.render(source, Collections.emptyMap(), position -> editable, sensitive);
         } else if (!reading) {
             closePreview();
         }
@@ -178,7 +179,7 @@ final class ContentEditor {
 
     private void closePreview() {
         if (preview == null) return;
-        content.removeView(preview);
+        content.removeView(preview.container());
         preview.destroy();
         preview = null;
     }
@@ -215,9 +216,10 @@ final class ContentEditor {
 
     void show(String title, boolean fullscreen, BooleanSupplier sensitive,
               BooleanSupplier hasAlternativeContent, Consumer<String> save) {
+        this.sensitive = sensitive.getAsBoolean();
         dialog = activity.show(new AlertDialog.Builder(activity).setTitle(title)
                 .setView(fullscreen ? fillHeight(body) : body).setNegativeButton("取消", null)
-                .setPositiveButton("儲存", null), sensitive.getAsBoolean(), this::closePreview);
+                .setPositiveButton("儲存", null), this.sensitive, this::closePreview);
         boolean markdown = readingSource != null;
         Runnable commit = () -> {
             if (!activity.canAct()) return;

@@ -6,6 +6,7 @@ import org.commonmark.ext.autolink.AutolinkExtension;
 import org.commonmark.node.Image;
 import org.commonmark.node.Link;
 import org.commonmark.node.Node;
+import org.commonmark.node.Paragraph;
 import org.commonmark.node.SourceSpan;
 import org.commonmark.node.Text;
 import org.commonmark.parser.IncludeSourceSpans;
@@ -156,6 +157,7 @@ final class Article {
     }
 
     static String textMarkdown(String content, TextFormat format) {
+        if (format == TextFormat.URL && Vault.isWebLink(content)) return "<" + content.trim() + ">";
         return format.markdown(content) ? content : literalMarkdown(content);
     }
 
@@ -163,12 +165,37 @@ final class Article {
         if (!WEB_SCHEME.matcher(content).find()) return null;
         String source = textMarkdown(content, format);
         for (Node node = LINK_PARSER.parse(source); node != null; node = nextProseNode(node)) {
-            if (node instanceof Link link && Vault.isWebLink(link.getDestination())) {
-                URI url = URI.create(link.getDestination());
-                if (url.getRawUserInfo() == null) return url;
+            if (node instanceof Link link) {
+                URI url = webUri(link.getDestination());
+                if (url != null) return url;
             }
         }
         return null;
+    }
+
+    static URI standaloneWebLink(String content, TextFormat format) {
+        if (!WEB_SCHEME.matcher(content).find()) return null;
+        String trimmed = content.trim();
+        if (Vault.isWebLink(trimmed)) return webUri(trimmed);
+        if (!format.markdown(content)) return null;
+        Node paragraph = LINK_PARSER.parse(trimmed).getFirstChild();
+        return paragraph instanceof Paragraph && paragraph.getNext() == null
+                ? standaloneWebLink(paragraph) : null;
+    }
+
+    static URI standaloneWebLink(Node paragraph) {
+        return paragraph.getFirstChild() instanceof Link link && link.getNext() == null
+                ? webUri(link.getDestination()) : null;
+    }
+
+    private static URI webUri(String address) {
+        if (!Vault.isWebLink(address)) return null;
+        URI url = URI.create(address.trim());
+        return url.getRawUserInfo() == null ? url : null;
+    }
+
+    static String webCardLabel(URI url) {
+        return LinkPreview.youtubeId(url).isEmpty() ? "網址" : "影片";
     }
 
     private static String literalMarkdown(String content) {

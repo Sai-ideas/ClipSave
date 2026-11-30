@@ -81,12 +81,14 @@ final class LinkPreviewCards {
         privateCard = attach(slot, url, true);
     }
 
-    private static URI previewUrl(String content, TextFormat format) {
-        return supports(format) ? Article.firstWebLink(content, format) : null;
+    static URI previewUrl(String content, TextFormat format) {
+        if (!supports(format)) return null;
+        return format == TextFormat.MARKDOWN_CARD || format == TextFormat.URL ? Article.standaloneWebLink(content, format)
+                : Article.firstWebLink(content, format);
     }
 
     static boolean supports(TextFormat format) {
-        return format != TextFormat.MARKDOWN_CARD && format.listStyle() == null;
+        return format.listStyle() == null;
     }
 
     private Card attach(FrameLayout slot, URI url, boolean sensitive) {
@@ -188,7 +190,7 @@ final class LinkPreviewCards {
         privateCard = null;
     }
 
-    private void stopPlaying() {
+    void stopPlaying() {
         if (playing == null) return;
         playing.stop();
         playing = null;

@@ -82,6 +82,7 @@ public final class MainActivity extends Activity {
     private LinearLayout results;
     final LinkPreviewCards linkPreviews = new LinkPreviewCards(this);
     private final CardImages cardImages = new CardImages(this);
+    MarkdownPreview markdownPreview;
     private TextView listTitle;
     private TextView listCount;
     private List<Vault.Entry> entries = Collections.emptyList();
@@ -144,6 +145,7 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        if (markdownPreview != null) markdownPreview.resumeMedia();
         if (!locked && !workspace.active()) refresh();
         workspace.resumeShelf();
         if (root != null) root.post(linkPreviews::loadVisible);
@@ -162,6 +164,7 @@ public final class MainActivity extends Activity {
     @Override protected void onPause() {
         if (saveBeforeBackground != null) saveBeforeBackground.run();
         resumed = false;
+        if (markdownPreview != null) markdownPreview.pauseMedia();
         foregroundVersion++;
         linkPreviews.background();
         cardImages.reset();
@@ -483,18 +486,19 @@ public final class MainActivity extends Activity {
         LinearLayout card = column();
         card.setBackground(panel(18));
         card.setPadding(dp(14), dp(12), dp(14), dp(8));
-        String type = entry.type();
+        String type = entry.sensitive() ? "" : entry.type();
         LinearLayout heading = row();
         heading.addView(iconBadge(entry.sensitive() ? R.drawable.ic_lock : switch (type) {
             case "圖片" -> R.drawable.ic_image;
             case "清單" -> R.drawable.ic_md_tasks;
             case "網址" -> R.drawable.ic_link;
+            case "影片" -> R.drawable.ic_video;
             case "Markdown" -> R.drawable.ic_markdown;
             default -> R.drawable.ic_document;
         }, 34));
 
         LinearLayout details = column();
-        String badge = entry.displayTitle();
+        String badge = entry.displayTitle(type);
         if (entry.pinned()) badge += "  ·  置頂";
         if (!entry.sensitive() && !entry.tag().isEmpty()) badge += "  ·  " + entry.tag();
         TextView cardTitle = text(badge, 13, accent, true);
