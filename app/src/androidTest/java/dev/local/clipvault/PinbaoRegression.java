@@ -228,7 +228,15 @@ public final class PinbaoRegression extends Instrumentation {
             check(Vault.Entry.fromJson(created.toJson()).equals(created), "typed clip survives JSON round trip");
 
             draft = vault.createDraft("清單 " + marker);
-            Draft copied = vault.addDraftClips(draft.id(), List.of(created.id()), false);
+            Draft target = draft;
+            onMain(() -> {
+                View row = named(root(screen), "1. " + item);
+                described((View) row.getParent().getParent(), "加入拼報").performClick();
+            });
+            await(() -> onMain(() -> dialog(screen) != null && dialog(screen).getListView() != null), "list Pinbao picker");
+            onMain(() -> choose(dialog(screen).getListView(), target.title()));
+            await(() -> onMain(() -> screen.canAct() && dialog(screen) == null), "list added to Pinbao");
+            Draft copied = vault.draft(draft.id());
             check(copied.blocks().get(0).listStyle() == ordered && copied.blocks().get(0).listItems().get(0).checked(),
                     "Pinbao copies the saved style and hidden check state");
             check(Article.exportMarkdown(copied).contains("1. " + item)
@@ -848,15 +856,15 @@ public final class PinbaoRegression extends Instrumentation {
             onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
 
 
-            runOnMainSync(() -> {
-                View card = named(root(screen), image.content());
-                card.performClick();
-                check(card != null, "fixture image card");
-            });
+            View thumbnail = onMain(() -> described((View) named(root(screen), image.content()).getParent(),
+                    "剪輯圖片縮圖"));
+            runOnMainSync(() -> thumbnail.requestRectangleOnScreen(new android.graphics.Rect(
+                    0, 0, thumbnail.getWidth(), thumbnail.getHeight()), true));
+            await(() -> onMain(() -> thumbnail instanceof android.widget.ImageView view && view.getDrawable() != null),
+                    "public clip decodes an inline thumbnail");
+            onMain(thumbnail::performClick);
             await(() -> onMain(() -> dialog(screen) != null
                     && find(dialogRoot(screen), view -> view instanceof ZoomImage) != null), "fullscreen image");
-            check(onMain(() -> described(root(screen), "剪輯圖片縮圖") instanceof android.widget.ImageView),
-                    "public image has an inline thumbnail view");
             await(() -> onMain(() -> {
                 View photo = find(dialogRoot(screen), view -> view instanceof ZoomImage);
                 return photo.getHeight() >= root(screen).getHeight() * 0.65;

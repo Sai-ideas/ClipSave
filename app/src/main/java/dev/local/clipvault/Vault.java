@@ -56,7 +56,9 @@ final class Vault {
             return format.listStyle() != null ? "清單" : "Markdown";
         }
 
-        boolean canEditUrl() { return (!attachment() && format.listStyle() == null) || supportsAttachment(mime); }
+        boolean canAddToPinbao() { return !attachment() || supportsAttachment(mime); }
+
+        boolean canEditUrl() { return canAddToPinbao() && format.listStyle() == null; }
 
         String displayTitle() {
             if (!title.isEmpty()) return title;
