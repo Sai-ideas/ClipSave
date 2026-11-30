@@ -231,7 +231,7 @@ public final class PinbaoRegression extends Instrumentation {
             Draft target = draft;
             onMain(() -> {
                 View row = named(root(screen), "1. " + item);
-                described((View) row.getParent().getParent(), "加入拼報").performClick();
+                return described((View) row.getParent().getParent(), "加入拼報").performClick();
             });
             await(() -> onMain(() -> dialog(screen) != null && dialog(screen).getListView() != null), "list Pinbao picker");
             onMain(() -> choose(dialog(screen).getListView(), target.title()));
