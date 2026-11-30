@@ -52,10 +52,11 @@ final class Vault {
         String type() {
             if (mime.equals("application/pdf")) return "PDF";
             if (mime.startsWith("image/")) return "圖片";
-            return "文字";
+            if (format == TextFormat.URL) return "網址";
+            return format.listStyle() != null ? "清單" : "Markdown";
         }
 
-        boolean canEditUrl() { return !attachment() || supportsAttachment(mime); }
+        boolean canEditUrl() { return (!attachment() && format.listStyle() == null) || supportsAttachment(mime); }
 
         String displayTitle() {
             if (!title.isEmpty()) return title;
@@ -154,7 +155,7 @@ final class Vault {
     }
 
     synchronized Entry addText(String text, TextFormat format, boolean sensitive, String description) throws Exception {
-        String url = isWebLink(text) ? text.trim() : "";
+        String url = format != TextFormat.MARKDOWN_CARD && isWebLink(text) ? text.trim() : "";
         return addText(url.isEmpty() ? text : url, url, format, sensitive, description);
     }
 
@@ -171,6 +172,9 @@ final class Vault {
     private Entry storeText(String text, String url, TextFormat format, boolean sensitive,
                             String description, boolean separate) throws Exception {
         url = normalizeUrl(url);
+        if (format == TextFormat.URL && (url.isEmpty() || !url.equals(text.trim()))) {
+            throw new Limit("請輸入有效的 HTTP 或 HTTPS 網址。");
+        }
         text = clipBody(text, url);
         String title = sensitive ? normalizeTitle(description) : "";
         load();
@@ -180,7 +184,8 @@ final class Vault {
         int match = -1;
         for (int i = 0; !separate && i < next.size(); i++) {
             Entry old = next.get(i);
-            if (old.attachment() || !old.content().equals(text) || !old.url().equals(url)) continue;
+            if (old.attachment() || !old.content().equals(text) || !old.url().equals(url)
+                    || ((format.explicitCard() || old.format().explicitCard()) && old.format() != format)) continue;
             if (match < 0) match = i;
             if (old.sensitive() == sensitive) {
                 match = i;
@@ -221,8 +226,20 @@ final class Vault {
         Entry current = entry(id);
         if (!current.canEditUrl()) throw new Limit("只有文字與圖片可以設定主要網址。");
         String link = normalizeUrl(url);
+        if (current.format() == TextFormat.URL) {
+            if (link.isEmpty()) throw new Limit("網址卡需要一個網址。");
+            updateClip(current, link, link, current.format());
+            return;
+        }
         String content = current.attachment() ? current.content() : clipBody(current.content(), link);
         updateClip(current, content, link, current.format());
+    }
+
+    synchronized void updateList(Entry expected, String content, Checklist.Style style) throws Exception {
+        Entry current = entry(expected.id());
+        if (!current.equals(expected)) throw new Limit("這張清單已有變更，請重新開啟。");
+        if (current.format().listStyle() == null) throw new Limit("這張卡片不是清單。");
+        updateClip(current, clipBody(content, ""), "", style.format);
     }
 
     private void updateClip(Entry current, String content, String url, TextFormat format) throws Exception {
@@ -425,6 +442,7 @@ final class Vault {
     private static boolean sourceDiffers(Draft.Block block, Entry source) {
         return !block.image() && source != null && !source.attachment()
                 && (!source.content().equals(block.content())
+                || ((source.format().explicitCard() || block.format().explicitCard()) && source.format() != block.format())
                 || source.format().markdown(source.content()) != block.format().markdown(block.content()));
     }
 

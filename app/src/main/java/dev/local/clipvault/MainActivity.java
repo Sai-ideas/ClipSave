@@ -80,7 +80,8 @@ public final class MainActivity extends Activity {
     private SharedPreferences preferences;
     private LinearLayout root;
     private LinearLayout results;
-    private final LinkPreviewCards linkPreviews = new LinkPreviewCards(this);
+    final LinkPreviewCards linkPreviews = new LinkPreviewCards(this);
+    private final CardImages cardImages = new CardImages(this);
     private TextView listTitle;
     private TextView listCount;
     private List<Vault.Entry> entries = Collections.emptyList();
@@ -145,6 +146,7 @@ public final class MainActivity extends Activity {
         resumed = true;
         if (!locked && !workspace.active()) refresh();
         workspace.resumeShelf();
+        if (root != null) root.post(linkPreviews::loadVisible);
         resumePrivateAction();
         workspace.resumeExport();
     }
@@ -162,6 +164,7 @@ public final class MainActivity extends Activity {
         resumed = false;
         foregroundVersion++;
         linkPreviews.background();
+        cardImages.reset();
         if (privateDialog) dismissDialog();
         workspace.hidePrivateDraft();
         super.onPause();
@@ -295,7 +298,7 @@ public final class MainActivity extends Activity {
         toolbar.addView(strip, margins(-1, -2, 0, 2));
         LinearLayout page = newPage(toolbar, false);
         ((ScrollView) page.getParent()).setOnScrollChangeListener((view, x, y, oldX, oldY) ->
-                linkPreviews.loadVisible());
+                loadCardPreviews());
 
         LinearLayout listHeader = row();
         listTitle = text("剪輯", 22, ink, true);
@@ -305,7 +308,7 @@ public final class MainActivity extends Activity {
         page.addView(listHeader, margins(-1, -2, 0, 8));
         results = column();
         results.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) ->
-                linkPreviews.loadVisible());
+                loadCardPreviews());
         page.addView(results);
         page.setFocusableInTouchMode(true);
         page.requestFocus();
@@ -395,6 +398,7 @@ public final class MainActivity extends Activity {
         dismissDialog();
         linkPreviews.background();
         linkPreviews.clearCards();
+        cardImages.reset();
         screenVersion++;
         busy = false;
         root = column();
@@ -425,6 +429,7 @@ public final class MainActivity extends Activity {
         }
         listTitle.setText(FILTERS[filter]);
         linkPreviews.clearCards();
+        cardImages.reset();
         results.removeAllViews();
         if (!loaded) {
             listCount.setText("");
@@ -450,7 +455,7 @@ public final class MainActivity extends Activity {
             results.addView(card(entry), margins(-1, -2, 0, 8));
         }
         listCount.setText(count + " 筆");
-        results.post(linkPreviews::loadVisible);
+        results.post(this::loadCardPreviews);
         if (count == 0) {
             TextView message = text(entries.isEmpty() ? "你的剪輯會顯示在這裡。" : "這個篩選條件沒有結果。",
                     15, muted, false);
@@ -460,10 +465,16 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void loadCardPreviews() {
+        linkPreviews.loadVisible();
+        cardImages.loadVisible();
+    }
+
     private boolean matchesFilter(Vault.Entry entry) {
         return switch (FILTERS[filter]) {
             case "全部" -> true;
             case "連結" -> !entry.url().isEmpty();
+            case "文字" -> !entry.attachment();
             default -> FILTERS[filter].equals(entry.type());
         };
     }
@@ -476,6 +487,9 @@ public final class MainActivity extends Activity {
         LinearLayout heading = row();
         heading.addView(iconBadge(entry.sensitive() ? R.drawable.ic_lock : switch (type) {
             case "圖片" -> R.drawable.ic_image;
+            case "清單" -> R.drawable.ic_md_tasks;
+            case "網址" -> R.drawable.ic_link;
+            case "Markdown" -> R.drawable.ic_markdown;
             default -> R.drawable.ic_document;
         }, 34));
 
@@ -505,6 +519,22 @@ public final class MainActivity extends Activity {
         content.setMaxLines(3);
         content.setEllipsize(TextUtils.TruncateAt.END);
         card.addView(content, margins(-1, -2, 10, 9));
+        Checklist.Style style = entry.format().listStyle();
+        if (!entry.sensitive() && style != null) {
+            card.removeView(content);
+            var items = Checklist.items(entry.content());
+            card.addView(ListCards.preview(this, items, style, false, true, null,
+                    (changed, failure) -> changeList(entry, changed, style, failure)),
+                    margins(-1, -2, 8, 4));
+            card.addView(button("編輯清單", surfaceSoft, accent, () -> editList(entry)),
+                    margins(-2, -2, 0, 8));
+        }
+
+        if (!entry.sensitive() && entry.mime().startsWith("image/")) {
+            ImageView thumbnail = cardImages.bind(entry);
+            thumbnail.setOnClickListener(view -> preview(entry));
+            card.addView(thumbnail, margins(-1, dp(128), 0, 8));
+        }
 
         android.widget.FrameLayout linkSlot = new android.widget.FrameLayout(this);
         linkSlot.setVisibility(View.GONE);
@@ -653,24 +683,52 @@ public final class MainActivity extends Activity {
     }
 
     private void addText() {
-        showTextEditor(null);
+        if (!canAct()) return;
+        String[] types = {"Markdown", "清單", "網址"};
+        show(new AlertDialog.Builder(this).setTitle("新增卡片").setItems(types, (dialog, index) -> {
+            switch (index) {
+                case 0 -> showTextEditor(null);
+                case 1 -> ListCards.edit(this, "", Checklist.Style.TASKS, false, (content, style) ->
+                        saveEditor(() -> { vault.addText(content, style.format, false, ""); return null; }, "已儲存"));
+                case 2 -> editCardUrl("", false, url -> saveEditor(
+                        () -> { vault.addText(url, TextFormat.URL, false, ""); return null; }, "已儲存"));
+            }
+        }).setNegativeButton("取消", null));
+    }
+
+    private void editList(Vault.Entry entry) {
+        if (!canAct()) return;
+        ListCards.edit(this, entry.content(), entry.format().listStyle(), entry.sensitive(), (content, style) ->
+                saveEditor(() -> { vault.updateList(entry, content, style); return null; }, "已更新清單"));
+    }
+
+    private void changeList(Vault.Entry entry, String content, Checklist.Style style, Runnable failure) {
+        run(() -> {
+            vault.updateList(entry, content, style);
+            return new Snapshot(vault.list(), vault.retentionDays());
+        }, snapshot -> {
+            entries = snapshot.entries();
+            retentionDays = snapshot.days();
+            render();
+        }, failure);
     }
 
     private void showTextEditor(Vault.Entry entry) {
         if (busy) return;
         String original = entry == null ? "" : entry.content();
         String primary = entry == null ? "" : entry.url();
-        TextFormat originalFormat = entry == null ? TextFormat.MARKDOWN : entry.format();
+        TextFormat originalFormat = entry == null ? TextFormat.MARKDOWN_CARD : entry.format();
+        TextFormat editedFormat = originalFormat == TextFormat.MARKDOWN_CARD ? originalFormat : TextFormat.MARKDOWN;
         ContentEditor editor = new ContentEditor(this, "輸入 Markdown 內文", original, Vault.MAX_TEXT, true);
         editor.enableReading(() -> {
             String value = editor.input.getText().toString();
             String source = value.trim().isEmpty() ? primary : value;
-            return Article.textMarkdown(source, original.equals(source) ? originalFormat : TextFormat.MARKDOWN);
+            return Article.textMarkdown(source, original.equals(source) ? originalFormat : editedFormat);
         }, entry != null);
         editor.show(entry == null ? "新增文字" : "剪輯內容", true,
                 () -> entry != null && entry.sensitive(), () -> !primary.isEmpty(), value -> {
                     String content = value.trim().isEmpty() ? primary : value;
-                    TextFormat format = original.equals(content) ? originalFormat : TextFormat.MARKDOWN;
+                    TextFormat format = original.equals(content) ? originalFormat : editedFormat;
                     saveEditor(() -> {
                         if (entry == null) vault.addText(content, format, false, "");
                         else vault.updateText(entry.id(), content, format);
@@ -830,7 +888,8 @@ public final class MainActivity extends Activity {
             ClipData clip = entry.attachment()
                     ? new ClipData("剪存附件", new String[]{entry.mime()},
                             new ClipData.Item(AttachmentProvider.uri(this, entry.id())))
-                    : ClipData.newPlainText("剪存", entry.content());
+                    : ClipData.newPlainText("剪存", entry.format().listStyle() == null ? entry.content()
+                            : Checklist.display(Checklist.items(entry.content()), entry.format().listStyle(), true));
             writeClipboard(clip, entry.sensitive());
             if (Build.VERSION.SDK_INT < 33) toast("已複製到系統剪貼簿。");
         } catch (RuntimeException error) {
@@ -844,55 +903,73 @@ public final class MainActivity extends Activity {
 
     private void openPreview(Vault.Entry entry) {
         if (!entry.attachment()) {
-            showTextEditor(entry);
+            if (entry.format().listStyle() != null) editList(entry);
+            else if (entry.format() == TextFormat.URL) editUrl(entry);
+            else showTextEditor(entry);
             return;
         }
-        int visibleVersion = foregroundVersion;
-        run(() -> previewBitmap(entry), bitmap -> {
-            if (!resumed || (entry.sensitive() && visibleVersion != foregroundVersion)) return;
-            boolean pdf = entry.mime().equals("application/pdf");
-            if (pdf) {
-                LinearLayout body = dialogBody();
-                ImageView image = new ImageView(this);
-                image.setAdjustViewBounds(true);
-                image.setImageBitmap(bitmap);
-                image.setContentDescription("PDF 預覽");
-                body.addView(image, new LinearLayout.LayoutParams(-1, -2));
-                body.addView(text("第 1 頁", 13, muted, false));
-                show(new AlertDialog.Builder(this).setTitle("PDF").setView(body)
-                        .setPositiveButton("關閉", null), entry.sensitive());
-                return;
-            }
+        if (!entry.mime().equals("application/pdf")) {
+            openImageViewer(entry.sensitive(), () -> decodeViewImage(vault.attachmentData(entry.id())));
+            return;
+        }
+        runForeground(() -> previewBitmap(entry), bitmap -> {
+            LinearLayout body = dialogBody();
+            ImageView image = new ImageView(this);
+            image.setAdjustViewBounds(true);
+            image.setImageBitmap(bitmap);
+            image.setContentDescription("PDF 預覽");
+            body.addView(image, new LinearLayout.LayoutParams(-1, -2));
+            body.addView(text("第 1 頁", 13, muted, false));
+            show(new AlertDialog.Builder(this).setTitle("PDF").setView(body)
+                    .setPositiveButton("關閉", null), entry.sensitive());
+        });
+    }
+
+    void openImageViewer(boolean sensitive, Callable<Bitmap> load) {
+        if (!canAct()) return;
+        runForeground(load, bitmap -> {
             ZoomImage image = new ZoomImage(this, bitmap);
-            AlertDialog viewer = show(new AlertDialog.Builder(this).setTitle("圖片預覽").setView(ContentEditor.fillHeight(image))
-                    .setNeutralButton("重設縮放", null).setPositiveButton("關閉", null), entry.sensitive());
+            AlertDialog viewer = show(new AlertDialog.Builder(this).setTitle("圖片預覽")
+                    .setView(ContentEditor.fillHeight(image)).setNeutralButton("重設縮放", null)
+                    .setPositiveButton("關閉", null), sensitive);
             ContentEditor.fullscreen(this, viewer);
             viewer.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> image.reset());
-        }, null);
+        });
     }
 
     private Bitmap previewBitmap(Vault.Entry entry) throws Exception {
         byte[] bytes = vault.attachmentData(entry.id());
-        if (entry.mime().equals("application/pdf")) {
-            try (ParcelFileDescriptor fd = AttachmentProvider.seekable(this, bytes);
+        try (ParcelFileDescriptor fd = AttachmentProvider.seekable(this, bytes);
                  PdfRenderer renderer = new PdfRenderer(fd);
                  PdfRenderer.Page page = renderer.openPage(0)) {
-                double factor = 900.0 / Math.max(page.getWidth(), page.getHeight());
-                int width = Math.max(1, (int) (page.getWidth() * factor));
-                int height = Math.max(1, (int) (page.getHeight() * factor));
-                Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                bitmap.eraseColor(Color.WHITE);
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
-                return bitmap;
-            }
+            double factor = 900.0 / Math.max(page.getWidth(), page.getHeight());
+            int width = Math.max(1, (int) (page.getWidth() * factor));
+            int height = Math.max(1, (int) (page.getHeight() * factor));
+            Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            bitmap.eraseColor(Color.WHITE);
+            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+            return bitmap;
+        } finally {
+            Arrays.fill(bytes, (byte) 0);
         }
+    }
+
+    Bitmap loadCardImage(String id) throws Exception {
+        return decodeImage(vault.attachmentData(id), 480);
+    }
+
+    Bitmap decodeViewImage(byte[] bytes) throws Vault.Limit {
+        return decodeImage(bytes, 2400);
+    }
+
+    private Bitmap decodeImage(byte[] bytes, int limit) throws Vault.Limit {
         try {
             return ImageDecoder.decodeBitmap(ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes)),
                     (decoder, info, source) -> {
                         android.util.Size size = info.getSize();
                         int longest = Math.max(size.getWidth(), size.getHeight());
-                        if (longest > 2400) {
-                            float ratio = 2400f / longest;
+                        if (longest > limit) {
+                            float ratio = (float) limit / longest;
                             decoder.setTargetSize(Math.max(1, Math.round(size.getWidth() * ratio)),
                                     Math.max(1, Math.round(size.getHeight() * ratio)));
                         }
@@ -909,7 +986,9 @@ public final class MainActivity extends Activity {
         if (busy) return;
         ArrayList<String> options = new ArrayList<>(Arrays.asList("標題與標籤", "刪除"));
         if (entry.canEditUrl()) options.add("編輯網址");
-        if (entry.sensitive() && !entry.attachment()) options.add("預覽內文連結");
+        if (entry.sensitive() && !entry.attachment() && LinkPreviewCards.supports(entry.format())) {
+            options.add("預覽內文連結");
+        }
         show(new AlertDialog.Builder(this).setTitle("剪輯選項")
                 .setItems(options.toArray(new String[0]), (d, which) -> {
                     switch (options.get(which)) {
@@ -923,7 +1002,27 @@ public final class MainActivity extends Activity {
                 }));
     }
 
+    void editCardUrl(String value, boolean sensitive, Consumer<String> save) {
+        ContentEditor editor = new ContentEditor(this, "HTTP 或 HTTPS 網址", value, Vault.MAX_LINK, false);
+        editor.input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_URI
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        editor.show("網址", false, () -> sensitive, url -> {
+            String trimmed = url.trim();
+            if (!Vault.isWebLink(trimmed)) {
+                editor.input.setError("請輸入有效的 HTTP 或 HTTPS 網址");
+                return;
+            }
+            save.accept(trimmed);
+        });
+    }
+
     private void editUrl(Vault.Entry entry) {
+        if (entry.format() == TextFormat.URL) {
+            editCardUrl(entry.url(), entry.sensitive(), url -> saveEditor(
+                    () -> { vault.updateUrl(entry.id(), url); return null; }, "已更新網址"));
+            return;
+        }
         ContentEditor editor = new ContentEditor(this, "主要網址（留空可清除）", entry.url(), Vault.MAX_LINK, false);
         editor.input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
                 | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);

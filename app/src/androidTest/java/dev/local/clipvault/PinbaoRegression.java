@@ -38,11 +38,13 @@ public final class PinbaoRegression extends Instrumentation {
     private record Point(float x, float y) {}
     private boolean contentOnly;
     private boolean linksOnly;
+    private boolean cardsOnly;
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
         contentOnly = arguments != null && "content".equals(arguments.getString("scope"));
         linksOnly = arguments != null && "links".equals(arguments.getString("scope"));
+        cardsOnly = arguments != null && "cards".equals(arguments.getString("scope"));
         start();
     }
 
@@ -50,7 +52,7 @@ public final class PinbaoRegression extends Instrumentation {
         Bundle report = new Bundle();
         try {
             Vault vault = Vault.get(getTargetContext());
-            if (!contentOnly && !linksOnly) {
+            if (!contentOnly && !linksOnly && !cardsOnly) {
                 checklist();
                 arrangement();
                 privacy(vault, UUID.randomUUID().toString());
@@ -58,12 +60,14 @@ public final class PinbaoRegression extends Instrumentation {
                 reorder(vault, UUID.randomUUID().toString());
                 workspace(vault, UUID.randomUUID().toString());
             }
-            if (!linksOnly) contentEditing(vault, UUID.randomUUID().toString());
-            linkPreviews(vault, UUID.randomUUID().toString());
+            if (!linksOnly && !cardsOnly) contentEditing(vault, UUID.randomUUID().toString());
+            if (!cardsOnly) linkPreviews(vault, UUID.randomUUID().toString());
+            if (!linksOnly) sharedCards(vault, UUID.randomUUID().toString());
             var config = getTargetContext().getResources().getConfiguration();
             int dpi = getTargetContext().getResources().getDisplayMetrics().densityDpi;
-            report.putString("stream", "PASS " + (linksOnly ? "" : (contentOnly ? "" : "Pinbao, ")
-                    + "content editing, Markdown, image preview, and ") + "URL and video preview at " + config.screenWidthDp
+            String suite = cardsOnly ? "shared cards" : linksOnly ? "URL and video preview"
+                    : (contentOnly ? "" : "Pinbao, ") + "content editing, previews, and shared cards";
+            report.putString("stream", "PASS " + suite + " at " + config.screenWidthDp
                     + "dp, font scale " + config.fontScale + ", density " + dpi + "dpi\n");
             finish(Activity.RESULT_OK, report);
         } catch (Throwable error) {
@@ -114,6 +118,8 @@ public final class PinbaoRegression extends Instrumentation {
                 "", TextFormat.MARKDOWN, false, "");
         Vault.Entry page = vault.addText("Page " + marker + "\n" + unreachable,
                 primary, TextFormat.PLAIN, false, "");
+        Draft mediaDraft = vault.createDraft("影音 " + marker);
+        vault.addDraftClips(mediaDraft.id(), List.of(video.id()), false);
         MainActivity screen = null;
         try {
             screen = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
@@ -178,10 +184,82 @@ public final class PinbaoRegression extends Instrumentation {
                 MainActivity ui = screen;
                 runOnMainSync(ui::finish);
             }
+            vault.deleteDraft(vault.draft(mediaDraft.id()));
             vault.delete(page.id());
             vault.delete(video.id());
             vault.delete(attributeOnly.id());
             vault.delete(hidden.id());
+        }
+    }
+
+    private void sharedCards(Vault vault, String marker) throws Exception {
+        String item = "買牛奶 " + marker;
+        String checked = "- [x] " + item + "\n- [ ] 第二項";
+        var ordered = Checklist.Style.ORDERED;
+        var bullets = Checklist.Style.BULLETS;
+        var tasks = Checklist.Style.TASKS;
+        check(Checklist.display(Checklist.items(checked), ordered, true).equals("1. " + item + "\n2. 第二項"),
+                "ordered output uses its own style");
+        check(Checklist.display(Checklist.items(checked), bullets, true).equals("- " + item + "\n- 第二項"),
+                "bullet output uses its own style");
+        check(Checklist.display(Checklist.items(checked), tasks, true).equals(checked),
+                "task output includes its checked state");
+        var old = Draft.Block.text(Draft.Block.Kind.NUMBERED.mime, item + "\n[X] literal");
+        check(old.listStyle() == ordered && !old.listItems().get(1).checked()
+                && old.listItems().get(1).text().equals("[X] literal"), "old numbered blocks keep literal content");
+
+        MainActivity screen = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        Vault.Entry created = null;
+        Draft draft = null;
+        try {
+            await(() -> onMain(() -> screen.canAct() && action(screen, "新增文字") != null), "shared cards home");
+            onMain(() -> action(screen, "新增文字").performClick());
+            onMain(() -> choose(dialog(screen).getListView(), "清單"));
+            runOnMainSync(() -> {
+                editInput(screen).setText(checked);
+                named(dialogRoot(screen), "有序").performClick();
+                dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            });
+            await(() -> onMain(() -> screen.canAct() && named(root(screen), "1. " + item) != null),
+                    "new ordered list renders on the clip card");
+            created = vault.list().stream().filter(entry -> entry.content().equals(checked)).findFirst().orElseThrow();
+            check(created.format() == TextFormat.LIST_ORDERED, "clip style is stored beside canonical checked data");
+            check(Vault.Entry.fromJson(created.toJson()).equals(created), "typed clip survives JSON round trip");
+
+            draft = vault.createDraft("清單 " + marker);
+            Draft copied = vault.addDraftClips(draft.id(), List.of(created.id()), false);
+            check(copied.blocks().get(0).listStyle() == ordered && copied.blocks().get(0).listItems().get(0).checked(),
+                    "Pinbao copies the saved style and hidden check state");
+            check(Article.exportMarkdown(copied).contains("1. " + item)
+                    && !Article.exportMarkdown(copied).contains("[x]"), "export follows the active style");
+            var taskBlock = copied.blocks().get(0).withText(checked, TextFormat.LIST_TASKS);
+            Draft taskDraft = vault.updateDraft(copied, copied.withContent(copied.title(), List.of(taskBlock)));
+            var article = Article.preview(taskDraft);
+            int task = article.source().indexOf("[x]");
+            Draft changed = article.toggle(taskDraft, task, false);
+            check(!changed.blocks().get(0).listItems().get(0).checked()
+                    && Checklist.items(vault.entry(created.id()).content()).get(0).checked(),
+                    "full-preview toggle updates the Pinbao copy only");
+
+            View listRow = onMain(() -> named(root(screen), "1. " + item));
+            View card = (View) listRow.getParent().getParent();
+            onMain(() -> button(card, "編輯清單").performClick());
+            runOnMainSync(() -> {
+                named(dialogRoot(screen), "待辦").performClick();
+                dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            });
+            await(() -> onMain(() -> named(root(screen), item) instanceof android.widget.CheckBox box
+                    && box.isChecked()), "switching back to tasks recalls the checked state");
+            onMain(() -> named(root(screen), item).performClick());
+            await(() -> onMain(() -> named(root(screen), item) instanceof android.widget.CheckBox box
+                    && !box.isChecked() && screen.canAct()), "the native checkbox changes the saved clip");
+            check(!Checklist.items(vault.entry(created.id()).content()).get(0).checked(),
+                    "native checkbox is persisted");
+        } finally {
+            runOnMainSync(screen::finish);
+            if (draft != null) vault.deleteDraft(vault.draft(draft.id()));
+            if (created != null) vault.delete(created.id());
         }
     }
 
@@ -731,6 +809,7 @@ public final class PinbaoRegression extends Instrumentation {
             await(() -> onMain(() -> screen.canAct() && dialog(screen) == null), "editor saved");
             String edited = checkedClip + "\n\n新增段落";
             onMain(() -> action(screen, "新增文字").performClick());
+            onMain(() -> choose(dialog(screen).getListView(), "Markdown"));
             runOnMainSync(() -> {
                 View editorRoot = dialogRoot(screen);
                 check(named(editorRoot, "標為私密") == null, "new editor omits private option");
@@ -776,6 +855,8 @@ public final class PinbaoRegression extends Instrumentation {
             });
             await(() -> onMain(() -> dialog(screen) != null
                     && find(dialogRoot(screen), view -> view instanceof ZoomImage) != null), "fullscreen image");
+            check(onMain(() -> described(root(screen), "剪輯圖片縮圖") instanceof android.widget.ImageView),
+                    "public image has an inline thumbnail view");
             await(() -> onMain(() -> {
                 View photo = find(dialogRoot(screen), view -> view instanceof ZoomImage);
                 return photo.getHeight() >= root(screen).getHeight() * 0.65;

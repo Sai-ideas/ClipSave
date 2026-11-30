@@ -52,7 +52,11 @@ final class LinkPreviewCards {
 
     void bind(FrameLayout slot, Vault.Entry entry) {
         if (entry.sensitive() || entry.attachment()) return;
-        URI url = Article.firstWebLink(entry.content(), entry.format());
+        bind(slot, entry.content(), entry.format());
+    }
+
+    void bind(FrameLayout slot, String content, TextFormat format) {
+        URI url = previewUrl(content, format);
         if (url == null) return;
         Card card = attach(slot, url, false);
         cards.add(card);
@@ -62,14 +66,27 @@ final class LinkPreviewCards {
     }
 
     void revealPrivate(FrameLayout slot, Vault.Entry entry) {
+        if (entry.attachment()) return;
+        revealPrivate(slot, entry.content(), entry.format());
+    }
+
+    void revealPrivate(FrameLayout slot, String content, TextFormat format) {
         if (!slot.isAttachedToWindow()) return;
-        URI url = entry.attachment() ? null : Article.firstWebLink(entry.content(), entry.format());
+        URI url = previewUrl(content, format);
         if (url == null) {
             activity.toast("這張剪輯內文沒有可預覽的網址。");
             return;
         }
         hidePrivate();
         privateCard = attach(slot, url, true);
+    }
+
+    private static URI previewUrl(String content, TextFormat format) {
+        return supports(format) ? Article.firstWebLink(content, format) : null;
+    }
+
+    static boolean supports(TextFormat format) {
+        return format != TextFormat.MARKDOWN_CARD && format.listStyle() == null;
     }
 
     private Card attach(FrameLayout slot, URI url, boolean sensitive) {

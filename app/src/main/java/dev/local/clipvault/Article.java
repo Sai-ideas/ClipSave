@@ -54,7 +54,7 @@ final class Article {
             BlockRange range = rangeAt(position);
             if (range == null) return draft;
             Draft.Block block = draft.blocks().get(range.index());
-            String content = block.kind() == Draft.Block.Kind.CHECKLIST
+            String content = block.listStyle() == Checklist.Style.TASKS
                     ? formatText(block, true) : block.content();
             String changed = MarkdownPreview.updateTask(content, position - range.start(), checked);
             if (content.equals(changed)) return draft;
@@ -91,7 +91,7 @@ final class Article {
             } else {
                 int start = result.length();
                 result.append(formatText(block, true));
-                if (taskRange != null && (block.kind() == Draft.Block.Kind.CHECKLIST
+                if (taskRange != null && (block.listStyle() == Checklist.Style.TASKS
                         || (block.kind() == Draft.Block.Kind.TEXT && block.format().markdown(block.content())))) {
                     taskRange.accept(new BlockRange(index, start, result.length()));
                 }
@@ -140,6 +140,9 @@ final class Article {
 
     static String formatText(Draft.Block block, boolean markdown) {
         String content = block.content();
+        if (block.format().listStyle() != null) {
+            return Checklist.display(block.listItems(), block.listStyle(), markdown);
+        }
         Draft.Block.Kind kind = block.kind();
         return switch (kind) {
             case SUBHEADING -> markdown ? "## " + content : content;
@@ -148,7 +151,7 @@ final class Article {
             case QUOTE, BULLETS, NUMBERED -> formatLines(content, kind, markdown);
             case CHECKLIST -> Checklist.render(Checklist.items(content), markdown);
             case CODE -> markdown ? fencedCode(content) : content;
-            case TEXT -> markdown ? textMarkdown(content, block.format()) : content;
+            case TEXT, WEB -> markdown ? textMarkdown(content, block.format()) : content;
         };
     }
 

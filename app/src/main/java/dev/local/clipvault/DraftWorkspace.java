@@ -17,7 +17,6 @@ import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.BaseAdapter;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -352,6 +351,7 @@ final class DraftWorkspace {
         reloadShelf = false;
         current = draft;
         if (sameDraft) {
+            activity.linkPreviews.clearCards();
             if (!keepPreview) activity.dismissDialog();
             editorBar.removeAllViews();
             page.removeAllViews();
@@ -361,12 +361,16 @@ final class DraftWorkspace {
         }
         bindEditorToolbar(draft);
         ScrollView scroll = (ScrollView) page.getParent();
+        scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> activity.linkPreviews.loadVisible());
         if (draft.blocks().isEmpty()) {
             add(activity.text("插入素材或寫一段文字開始。", 15, muted, false), 16);
         } else {
             renderCards(draft, scroll);
         }
-        if (offset > 0) scroll.post(() -> scroll.scrollTo(0, offset));
+        scroll.post(() -> {
+            if (offset > 0) scroll.scrollTo(0, offset);
+            activity.linkPreviews.loadVisible();
+        });
     }
 
     private void bindEditorToolbar(Draft draft) {
@@ -567,7 +571,7 @@ final class DraftWorkspace {
         Draft.Block.Kind kind = block.kind();
         Button fold = null;
         if (!reading) {
-            String type = block.image() ? "圖片" : kind.label;
+            String type = block.image() ? "圖片" : block.listStyle() != null ? "清單" : kind.label;
             LinearLayout header = activity.row();
             Button handle = dragTitle(type, "排序卡片，" + type + "，可拖曳或點按排序", order);
             handle.setEnabled(editing);
@@ -606,8 +610,10 @@ final class DraftWorkspace {
             if (selecting) body.setOnClickListener(view -> toggleSelected(draft, block.id()));
         }
 
-        View content = kind == Draft.Block.Kind.CHECKLIST ? checklistBlock(draft, index, editing)
-                : previewBlock(block, cardImages);
+        View content = block.listStyle() == null ? previewBlock(draft, block, cardImages)
+                : ListCards.preview(activity, block.listItems(), block.listStyle(), block.expanded(), editing,
+                        () -> toggleSelected(draft, block.id()),
+                        (value, failure) -> replaceBlock(draft, index, value, block.listStyle().format, failure));
         if (!block.expanded()) {
             if (content instanceof TextView text) {
                 text.setMaxLines(3);
@@ -618,6 +624,20 @@ final class DraftWorkspace {
         }
         body.addView(content, activity.margins(-1, -2, 0, 0));
         item.addView(body, activity.margins(-1, -2, reading ? 0 : 4, 0));
+        if (!selecting && (kind == Draft.Block.Kind.TEXT || kind == Draft.Block.Kind.WEB)
+                && !block.image() && LinkPreviewCards.supports(block.format())) {
+            android.widget.FrameLayout slot = new android.widget.FrameLayout(activity);
+            slot.setVisibility(View.GONE);
+            item.addView(slot, activity.margins(-1, -2, 6, 0));
+            if (draft.sensitive()) {
+                if (Article.firstWebLink(block.content(), block.format()) != null) {
+                    item.addView(activity.toolbarControl("預覽內文連結", "預覽私密內文連結", () ->
+                            activity.linkPreviews.revealPrivate(slot, block.content(), block.format())));
+                }
+            } else {
+                activity.linkPreviews.bind(slot, block.content(), block.format());
+            }
+        }
         if (kind != Draft.Block.Kind.DIVIDER && (reading || editing)) {
             bindFoldAction(body, content, block, fold, toggleFold);
         }
@@ -709,7 +729,7 @@ final class DraftWorkspace {
         String label = block.expanded() ? "摺疊內文" : "展開內文";
         Runnable refresh = () -> {
             boolean foldable = block.expanded() || content instanceof ImageView
-                    || (block.kind() == Draft.Block.Kind.CHECKLIST && Checklist.items(block.content()).size() > 3)
+                    || (block.listStyle() != null && block.listItems().size() > 3)
                     || exceedsLineLimit(content);
             if (fold != null) {
                 fold.setVisibility(foldable ? View.VISIBLE : View.INVISIBLE);
@@ -758,9 +778,13 @@ final class DraftWorkspace {
     }
 
     private void chooseBlockKind(Draft draft) {
-        Draft.Block.Kind[] kinds = Draft.Block.Kind.values();
+        var kinds = Arrays.stream(Draft.Block.Kind.values())
+                .filter(kind -> kind != Draft.Block.Kind.NUMBERED && kind != Draft.Block.Kind.BULLETS)
+                .toArray(Draft.Block.Kind[]::new);
         DraftSheet sheet = new DraftSheet(activity, "新增區塊", null, draft.sensitive());
-        ListView list = pickerCards(kinds.length, index -> kinds[index].label, index -> null, index -> false);
+        ListView list = pickerCards(kinds.length,
+                index -> kinds[index] == Draft.Block.Kind.CHECKLIST ? "清單" : kinds[index].label,
+                index -> null, index -> false);
         sheet.body.addView(list, new LinearLayout.LayoutParams(-1, -1));
         list.setOnItemClickListener((parent, row, index, id) -> {
             sheet.dismiss();
@@ -769,75 +793,53 @@ final class DraftWorkspace {
     }
 
     private void addBlock(Draft draft, Draft.Block.Kind kind) {
-        Consumer<String> save = text -> {
+        BiConsumer<String, TextFormat> save = (text, format) -> {
             ArrayList<Draft.Block> blocks = new ArrayList<>(draft.blocks());
-            blocks.add(Draft.Block.text(kind.mime, text));
+            blocks.add(Draft.Block.text(kind.mime, text, format));
             update(draft, draft.title(), blocks);
         };
-        if (kind == Draft.Block.Kind.DIVIDER) save.accept("");
-        else editBlockText(kind.label, kind, "", save);
+        switch (kind) {
+            case DIVIDER -> save.accept("", TextFormat.PLAIN);
+            case CHECKLIST -> ListCards.edit(activity, "", Checklist.Style.TASKS, draft.sensitive(),
+                    (text, style) -> save.accept(text, style.format));
+            case WEB -> activity.editCardUrl("", draft.sensitive(), text -> save.accept(text, TextFormat.URL));
+            case TEXT -> editMarkdown(draft, "", TextFormat.MARKDOWN_CARD, save);
+            default -> editText(kind.label, kind.hint, "", Vault.MAX_TEXT, kind.multiline,
+                    text -> save.accept(text, TextFormat.PLAIN));
+        }
     }
 
     private void editBlock(Draft draft, int index) {
         Draft.Block block = draft.blocks().get(index);
         Draft.Block.Kind kind = block.kind();
-        editBlockText("編輯區塊", kind, block.content(), text -> replaceBlock(draft, index, text));
-    }
-
-    private void editBlockText(String title, Draft.Block.Kind kind, String content, Consumer<String> save) {
-        if (kind == Draft.Block.Kind.CHECKLIST) {
-            editText("待辦清單", kind.hint, content, Vault.MAX_TEXT, true, Checklist::normalize, save);
+        BiConsumer<String, TextFormat> save = (text, format) -> replaceBlock(draft, index, text, format, null);
+        if (block.listStyle() != null) {
+            ListCards.edit(activity, Checklist.render(block.listItems(), true), block.listStyle(), draft.sensitive(),
+                    (text, style) -> save.accept(text, style.format));
+        } else if (kind == Draft.Block.Kind.WEB) {
+            activity.editCardUrl(block.content(), draft.sensitive(), text -> save.accept(text, TextFormat.URL));
+        } else if (kind == Draft.Block.Kind.TEXT) {
+            editMarkdown(draft, block.content(), block.format(), save);
         } else {
-            editText(title, kind.hint, content, Vault.MAX_TEXT, kind.multiline, save);
+            editText("編輯區塊", kind.hint, block.content(), Vault.MAX_TEXT, kind.multiline,
+                    text -> save.accept(text, block.format()));
         }
     }
 
-    private View checklistBlock(Draft draft, int index, boolean editing) {
-        LinearLayout list = activity.column();
-        List<Checklist.Item> items = Checklist.items(draft.blocks().get(index).content());
-        boolean expanded = draft.blocks().get(index).expanded();
-        int visibleCount = expanded ? items.size() : Math.min(3, items.size());
-        for (int position = 0; position < visibleCount; position++) {
-            int itemIndex = position;
-            Checklist.Item item = items.get(position);
-            CheckBox box = activity.checkbox(item.text(), item.checked());
-            box.setTextColor(ink);
-            box.setTextSize(16);
-            if (!expanded) {
-                box.setMaxLines(1);
-                box.setEllipsize(TextUtils.TruncateAt.END);
-            }
-            if (!editing) {
-                box.setClickable(false);
-                box.setFocusable(false);
-                list.addView(box, new LinearLayout.LayoutParams(-1, -2));
-                continue;
-            }
-            box.setOnLongClickListener(view -> {
-                toggleSelected(draft, draft.blocks().get(index).id());
-                return true;
-            });
-            box.setOnClickListener(view -> {
-                if (!activity.canAct()) {
-                    box.setChecked(item.checked());
-                    return;
-                }
-                ArrayList<Checklist.Item> changed = new ArrayList<>(items);
-                changed.set(itemIndex, new Checklist.Item(item.text(), box.isChecked()));
-                replaceBlock(draft, index, Checklist.render(changed, true), () -> box.setChecked(item.checked()));
-            });
-            list.addView(box, new LinearLayout.LayoutParams(-1, -2));
-        }
-        return list;
+    private void editMarkdown(Draft draft, String original, TextFormat format, BiConsumer<String, TextFormat> save) {
+        ContentEditor editor = new ContentEditor(activity, "輸入 Markdown 內文", original, Vault.MAX_TEXT, true);
+        TextFormat editedFormat = format == TextFormat.MARKDOWN_CARD ? format : TextFormat.MARKDOWN;
+        editor.enableReading(() -> {
+            String value = editor.input.getText().toString();
+            return Article.textMarkdown(value, original.equals(value) ? format : editedFormat);
+        }, false);
+        editor.show("Markdown", true, draft::sensitive,
+                text -> save.accept(text, original.equals(text) ? format : editedFormat));
     }
 
-    private void replaceBlock(Draft draft, int index, String content) {
-        replaceBlock(draft, index, content, null);
-    }
-
-    private void replaceBlock(Draft draft, int index, String content, Runnable failure) {
+    private void replaceBlock(Draft draft, int index, String content, TextFormat format, Runnable failure) {
         ArrayList<Draft.Block> blocks = new ArrayList<>(draft.blocks());
-        blocks.set(index, blocks.get(index).withContent(content));
+        blocks.set(index, blocks.get(index).withText(content, format));
         activity.runForeground(() -> editorData(vault.updateDraft(draft, draft.withContent(draft.title(), blocks)), null),
                 this::renderDraft, failure);
     }
@@ -950,14 +952,17 @@ final class DraftWorkspace {
         return images;
     }
 
-    private View previewBlock(Draft.Block block, Map<String, Bitmap> images) {
+    private View previewBlock(Draft draft, Draft.Block block, Map<String, Bitmap> images) {
         if (!block.image()) return textBlock(block);
         Bitmap image = images.get(block.sourceId());
         if (image == null) return activity.text(block.content(), 16, ink, false);
-        ImageView view = new ImageView(activity);
-        view.setImageBitmap(image);
-        view.setAdjustViewBounds(true);
-        view.setContentDescription("拼報圖片");
+        ImageView view = CardImages.view(activity, "拼報圖片", image);
+        if (selectedIds.isEmpty()) view.setOnClickListener(ignored ->
+                activity.openImageViewer(draft.sensitive(), () -> activity.decodeViewImage(vault.draftImage(draft, block))));
+        if (!reading) view.setOnLongClickListener(ignored -> {
+            toggleSelected(draft, block.id());
+            return true;
+        });
         return view;
     }
 

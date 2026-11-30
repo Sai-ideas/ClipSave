@@ -218,6 +218,7 @@ record Draft(String id, String title, List<Block> blocks, long updatedAt,
             BULLETS("text/bullets", "項目清單", "每行輸入一個項目", true),
             CHECKLIST("text/checklist", "待辦清單", "每行一項，輸入 \\[x] 可保留字面符號", true),
             NUMBERED("text/numbered", "編號清單", "每行輸入一個項目", true),
+            WEB("text/url", "網址", "輸入網址", false),
             CODE("text/code", "程式碼區塊", "輸入程式碼", true),
             DIVIDER("text/divider", "分隔線（---）", "", false);
 
@@ -235,7 +236,11 @@ record Draft(String id, String title, List<Block> blocks, long updatedAt,
         }
 
         static Block text(String mime, String content) {
-            return new Block(UUID.randomUUID().toString(), "", mime, content, 0, false, false, TextFormat.PLAIN);
+            return text(mime, content, TextFormat.PLAIN);
+        }
+
+        static Block text(String mime, String content, TextFormat format) {
+            return new Block(UUID.randomUUID().toString(), "", mime, content, 0, false, false, format);
         }
 
         static Block fromClip(Vault.Entry source) {
@@ -245,7 +250,24 @@ record Draft(String id, String title, List<Block> blocks, long updatedAt,
 
         boolean image() { return mime.startsWith("image/"); }
 
+        Checklist.Style listStyle() {
+            Checklist.Style style = format.listStyle();
+            if (style != null) return style;
+            return switch (kind()) {
+                case CHECKLIST -> Checklist.Style.TASKS;
+                case BULLETS -> Checklist.Style.BULLETS;
+                case NUMBERED -> Checklist.Style.ORDERED;
+                default -> null;
+            };
+        }
+
+        List<Checklist.Item> listItems() {
+            return format.listStyle() != null || kind() == Kind.CHECKLIST
+                    ? Checklist.items(content) : Checklist.literalItems(content);
+        }
+
         Kind kind() {
+            if (format == TextFormat.URL) return Kind.WEB;
             for (Kind kind : Kind.values()) {
                 if (kind.mime.equals(mime)) return kind;
             }
