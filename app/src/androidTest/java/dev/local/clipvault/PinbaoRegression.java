@@ -409,6 +409,17 @@ public final class PinbaoRegression extends Instrumentation {
         check(old.listStyle() == ordered && !old.listItems().get(1).checked()
                 && old.listItems().get(1).text().equals("[X] literal"), "old numbered blocks keep literal content");
 
+        String orderedItem = "有序篩選 " + marker;
+        String bulletItem = "無序篩選 " + marker;
+        String privateItem = "私密篩選 " + marker;
+        String privateTitle = "私密清單 " + marker;
+        String markdownBody = "- [ ] Markdown 篩選 " + marker;
+        var filterFixtures = List.of(
+                vault.addText("- [ ] " + orderedItem, ordered.format, false, ""),
+                vault.addText("- [ ] " + bulletItem, bullets.format, false, ""),
+                vault.addText("- [ ] " + privateItem, tasks.format, true, privateTitle),
+                vault.addText(markdownBody, TextFormat.MARKDOWN_CARD, false, ""));
+
         MainActivity screen = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         Vault.Entry created = null;
@@ -465,8 +476,19 @@ public final class PinbaoRegression extends Instrumentation {
                     && !box.isChecked() && screen.canAct()), "the native checkbox changes the saved clip");
             check(!Checklist.items(vault.entry(created.id()).content()).get(0).checked(),
                     "native checkbox is persisted");
+            check(onMain(() -> named(root(screen), markdownBody) != null), "Markdown list syntax is visible under All");
+            onMain(() -> button(root(screen), "清單").performClick());
+            check(onMain(() -> named(root(screen), "1. " + orderedItem) != null
+                    && named(root(screen), "• " + bulletItem) != null && named(root(screen), item) != null
+                    && named(root(screen), markdownBody) == null && named(root(screen), privateTitle) != null
+                    && named(root(screen), privateItem) == null), "List filter includes all list styles with private content masked");
+            runOnMainSync(() -> ((EditText) find(root(screen), view -> view instanceof EditText)).setText("有序篩選"));
+            check(onMain(() -> named(root(screen), "1. " + orderedItem) != null
+                    && named(root(screen), "• " + bulletItem) == null && named(root(screen), item) == null),
+                    "search narrows the List filter");
         } finally {
             runOnMainSync(screen::finish);
+            for (Vault.Entry fixture : filterFixtures) vault.delete(fixture.id());
             if (draft != null) vault.deleteDraft(vault.draft(draft.id()));
             if (created != null) vault.delete(created.id());
         }

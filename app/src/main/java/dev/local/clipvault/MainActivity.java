@@ -71,7 +71,7 @@ public final class MainActivity extends Activity {
     private static final int ENABLE_LOCK = 12;
     private static final String SENSITIVE = "android.content.extra.IS_SENSITIVE";
     private static final String VERIFIED_COPY = "dev.local.clipvault.VERIFIED_COPY";
-    private static final String[] FILTERS = {"全部", "文字", "連結", "圖片"};
+    private static final String[] FILTERS = {"全部", "文字", "連結", "圖片", "清單"};
     private static final int[] RETENTION = {7, 30, 90, 0};
     private static final String[] RETENTION_NAMES = {"7 天", "30 天", "90 天", "永久保留"};
     private static final ExecutorService WORK = Executors.newSingleThreadExecutor();
@@ -482,6 +482,7 @@ public final class MainActivity extends Activity {
             case "全部" -> true;
             case "連結" -> !entry.url().isEmpty();
             case "文字" -> !entry.attachment();
+            case "清單" -> entry.format().listStyle() != null;
             default -> FILTERS[filter].equals(entry.type());
         };
     }
