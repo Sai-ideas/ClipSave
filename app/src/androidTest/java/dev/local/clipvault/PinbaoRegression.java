@@ -126,8 +126,14 @@ public final class PinbaoRegression extends Instrumentation {
             }), "inline Markdown player is visible in the article");
             android.webkit.WebView player = onMain(() ->
                     (android.webkit.WebView) described(reader.container(), "YouTube 內嵌播放器"));
-            await(() -> previewHas(player, "document.querySelector('iframe').src.includes('/embed/M7lc1UVf-VE')"),
-                    "the visible player embeds the selected video");
+            await(() -> previewHas(player, "((document.querySelector('iframe') || {}).src || '')"
+                    + ".includes('/embed/M7lc1UVf-VE')") || onMain(() -> !player.isAttachedToWindow()),
+                    "the visible player embeds the selected video or reports a connection failure");
+            if (!onMain(player::isAttachedToWindow)) {
+                await(() -> previewHas(reader, "mediaCards[1].player.hidden"
+                        + " && mediaCards[1].box.previousElementSibling.querySelector('a').href === '" + videoUrl + "'"),
+                        "failed playback preserves its original link");
+            }
             onMain(() -> described(dialogRoot(activity), "編輯").performClick());
             await(() -> onMain(() -> !player.isAttachedToWindow() && body.contentEquals(editInput(activity).getText())),
                     "return to editing destroys player and preserves original source");
