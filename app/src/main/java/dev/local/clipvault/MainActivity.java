@@ -62,6 +62,7 @@ import java.util.Locale;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 public final class MainActivity extends Activity {
@@ -746,11 +747,13 @@ public final class MainActivity extends Activity {
         TextFormat originalFormat = entry == null ? TextFormat.MARKDOWN_CARD : entry.format();
         TextFormat editedFormat = originalFormat == TextFormat.MARKDOWN_CARD ? originalFormat : TextFormat.MARKDOWN;
         ContentEditor editor = new ContentEditor(this, "輸入 Markdown 內文", original, Vault.MAX_TEXT, true);
+        AtomicReference<ArticleClipboard> verifiedPaste = new AtomicReference<>();
         if (entry != null) {
             editor.inlineImages(entry.images());
         } else {
             editor.inlineImages(() -> {
                 ArticleClipboard article = matchingArticle(editor.input.getText().toString());
+                if (article != null) verifiedPaste.set(article);
                 return article == null ? new ContentEditor.InlineImages(Collections.emptyMap(), false)
                         : new ContentEditor.InlineImages(article.article().images(), article.sensitive());
             });
@@ -764,7 +767,10 @@ public final class MainActivity extends Activity {
                 () -> entry != null && entry.sensitive(), () -> !primary.isEmpty(), value -> {
                     String content = value.trim().isEmpty() ? primary : value;
                     TextFormat format = original.equals(content) ? originalFormat : editedFormat;
-                    ArticleClipboard article = entry == null ? matchingArticle(content) : null;
+                    ArticleClipboard verified = verifiedPaste.get();
+                    // Android may hide clipboard metadata by the time the background save runs.
+                    ArticleClipboard article = verified != null && verified.article().body().equals(content)
+                            ? verified : entry == null ? matchingArticle(content) : null;
                     saveEditor(() -> {
                         if (article != null) vault.addCopiedArticle(article.article(), article.sensitive(), "");
                         else if (entry == null) vault.addText(content, format, false, "");

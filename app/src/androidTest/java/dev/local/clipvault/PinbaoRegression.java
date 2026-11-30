@@ -163,6 +163,13 @@ public final class PinbaoRegression extends Instrumentation {
             await(() -> previewHas(pasted, "Array.from(document.images).some(i => i.naturalWidth === 20)"
                     + " && mediaCards[0].manual === '1' && mediaCards[0].state === 'new' && !mediaCards[0].load.hidden"),
                     "manually pasted private article keeps local images and waits for consent before loading remote images");
+            runOnMainSync(() -> {
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("fixture", "replacement"));
+                dialog(activity).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            });
+            await(() -> onMain(() -> activity.canAct() && dialog(activity) == null), "pasted private article saves");
+            check(vault.list().stream().anyMatch(entry -> entry.sensitive() && entry.content().equals(body)
+                    && entry.images().equals(saved.images())), "verified pasted content keeps its privacy and images after clipboard changes");
         } finally {
             runOnMainSync(activity::finish);
             for (Draft stored : vault.drafts()) {
