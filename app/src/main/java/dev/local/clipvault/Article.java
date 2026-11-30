@@ -27,9 +27,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
-import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -86,11 +84,8 @@ final class Article {
     }
 
     private static String render(Draft draft, Consumer<BlockRange> taskRange) {
-        return render(draft, taskRange, imageNames(draft));
-    }
-
-    private static String render(Draft draft, Consumer<BlockRange> taskRange, Map<String, String> names) {
         StringBuilder result = new StringBuilder("# ").append(escapeLiteral(draft.title()));
+        Map<String, String> names = imageNames(draft);
         for (int index = 0; index < draft.blocks().size(); index++) {
             Draft.Block block = draft.blocks().get(index);
             result.append("\n\n");
@@ -117,13 +112,10 @@ final class Article {
     static Copied copy(Draft draft) {
         Map<String, String> names = imageNames(draft);
         Map<String, Vault.ImageRef> images = inlineImages(draft);
-        // The copied article can later share a draft with other articles using the same numbered paths.
-        String prefix = "images/" + UUID.randomUUID() + "-";
-        names.replaceAll((id, path) -> prefix + path.substring("images/".length()));
         for (Draft.Block block : draft.blocks()) {
             if (block.image()) images.put(names.get(block.sourceId()), new Vault.ImageRef(block.sourceId(), block.bytes()));
         }
-        return new Copied(linkProse(render(draft, null, names)), Vault.ImageRef.immutable(images));
+        return new Copied(exportMarkdown(draft), Vault.ImageRef.immutable(images));
     }
 
     static Map<String, Vault.ImageRef> inlineImages(Draft draft) {
@@ -316,17 +308,19 @@ final class Article {
         HashSet<String> written = new HashSet<>();
         try (ZipOutputStream zip = new ZipOutputStream(destination)) {
             write(zip, "article.md", exportMarkdown(draft).getBytes(StandardCharsets.UTF_8));
-            for (int index = 0; index < draft.blocks().size(); index++) {
-                Draft.Block block = draft.blocks().get(index);
-                if (!block.image() || !written.add(block.sourceId())) continue;
+            for (Draft.Block block : draft.blocks()) {
+                if (!block.image()) continue;
+                String path = names.get(block.sourceId());
+                if (!written.add(path)) continue;
                 byte[] bytes = vault.draftImage(draft, block);
                 try {
-                    write(zip, names.get(block.sourceId()), bytes);
+                    write(zip, path, bytes);
                 } finally {
                     Arrays.fill(bytes, (byte) 0);
                 }
             }
             for (var image : inlineImages(draft).entrySet()) {
+                if (!written.add(image.getKey())) continue;
                 byte[] bytes = vault.inlineImage(image.getValue());
                 try {
                     write(zip, image.getKey(), bytes);
@@ -339,19 +333,18 @@ final class Article {
 
     static HashMap<String, String> imageNames(Draft draft) {
         HashMap<String, String> names = new HashMap<>();
-        for (int index = 0; index < draft.blocks().size(); index++) {
-            Draft.Block block = draft.blocks().get(index);
+        for (Draft.Block block : draft.blocks()) {
             if (block.image() && !names.containsKey(block.sourceId())) {
-                names.put(block.sourceId(), imageName(block, index));
+                names.put(block.sourceId(), imageName(block));
             }
         }
         return names;
     }
 
-    private static String imageName(Draft.Block block, int index) {
+    private static String imageName(Draft.Block block) {
         String extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(block.mime());
         if (extension == null || !extension.matches("[a-z0-9]+")) extension = "img";
-        return String.format(Locale.ROOT, "images/%02d.%s", index + 1, extension);
+        return "images/" + block.sourceId() + "." + extension;
     }
 
     private static void write(ZipOutputStream zip, String name, byte[] bytes) throws Exception {
