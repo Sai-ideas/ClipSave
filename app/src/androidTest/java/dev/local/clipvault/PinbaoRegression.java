@@ -179,6 +179,17 @@ public final class PinbaoRegression extends Instrumentation {
                 removeMonitor(browser);
             }
 
+            onMain(() -> action(ui, "拼報").performClick());
+            await(() -> onMain(() -> ui.canAct() && named(root(ui), mediaDraft.title()) != null), "video Pinbao shelf");
+            onMain(() -> button((View) named(root(ui), mediaDraft.title()).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> ui.canAct() && described(root(ui), "播放 YouTube") != null), "Pinbao inline video");
+            onMain(() -> described(root(ui), "播放 YouTube").performClick());
+            await(() -> onMain(() -> button(root(ui), "停止") != null
+                    && find(root(ui), view -> view instanceof android.webkit.WebView) != null), "Pinbao inline player starts");
+            View pinbaoPlayer = onMain(() -> find(root(ui), view -> view instanceof android.webkit.WebView));
+            onMain(() -> action(ui, "剪輯").performClick());
+            await(() -> onMain(() -> !pinbaoPlayer.isAttachedToWindow()
+                    && ui.canAct() && action(ui, "新增文字") != null), "leaving Pinbao detaches its player");
         } finally {
             if (screen != null) {
                 MainActivity ui = screen;
@@ -771,6 +782,7 @@ public final class PinbaoRegression extends Instrumentation {
             await(() -> onMain(() -> screen.canAct() && dialog(screen) == null
                     && clipAction(screen, image.content(), "開啟").isEnabled()), "image has primary URL");
             check(vault.entry(image.id()).url().equals(imageUrl), "image URL persisted");
+            inspectClipImage(screen, image);
 
             onMain(() -> named(root(screen), original).performClick());
             await(() -> onMain(() -> dialogRoot(screen).getHeight() >= root(screen).getHeight() * 0.85),
@@ -854,35 +866,6 @@ public final class PinbaoRegression extends Instrumentation {
                 return mask.isEnabled() && !mask.isChecked();
             }), "copied public text can be captured as public");
             onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
-
-
-            View thumbnail = onMain(() -> described((View) named(root(screen), image.content()).getParent(),
-                    "剪輯圖片縮圖"));
-            runOnMainSync(() -> thumbnail.requestRectangleOnScreen(new android.graphics.Rect(
-                    0, 0, thumbnail.getWidth(), thumbnail.getHeight()), true));
-            await(() -> onMain(() -> thumbnail instanceof android.widget.ImageView view && view.getDrawable() != null),
-                    "public clip decodes an inline thumbnail");
-            onMain(thumbnail::performClick);
-            await(() -> onMain(() -> dialog(screen) != null
-                    && find(dialogRoot(screen), view -> view instanceof ZoomImage) != null), "fullscreen image");
-            await(() -> onMain(() -> {
-                View photo = find(dialogRoot(screen), view -> view instanceof ZoomImage);
-                return photo.getHeight() >= root(screen).getHeight() * 0.65;
-            }), "image fills viewer body");
-            ZoomImage photo = onMain(() -> (ZoomImage) find(dialogRoot(screen), view -> view instanceof ZoomImage));
-            float base = onMain(() -> scale(photo));
-            runOnMainSync(() -> {
-                long now = SystemClock.uptimeMillis();
-                for (int tap = 0; tap < 2; tap++) {
-                    tap(photo, now + tap * 90, MotionEvent.ACTION_DOWN);
-                    tap(photo, now + tap * 90 + 40, MotionEvent.ACTION_UP);
-                }
-            });
-            check(onMain(() -> scale(photo) > base), "double tap zooms");
-            onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_NEUTRAL).performClick());
-            check(onMain(() -> scale(photo) == base), "reset zoom");
-            onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
-
             View search = onMain(() -> find(root(screen), v -> v instanceof EditText));
             runOnMainSync(() -> {
                 ScrollView list = (ScrollView) find(root(screen), v -> v instanceof ScrollView);
@@ -986,6 +969,39 @@ public final class PinbaoRegression extends Instrumentation {
         }
     }
 
+    private void inspectClipImage(MainActivity screen, Vault.Entry image) {
+        onMain(() -> {
+            View thumbnail = described((View) named(root(screen), image.content()).getParent(), "剪輯圖片縮圖");
+            return thumbnail.requestRectangleOnScreen(new android.graphics.Rect(
+                    0, 0, thumbnail.getWidth(), thumbnail.getHeight()), true);
+        });
+        await(() -> onMain(() -> {
+            View thumbnail = described((View) named(root(screen), image.content()).getParent(), "剪輯圖片縮圖");
+            return thumbnail instanceof android.widget.ImageView view && view.getDrawable() != null;
+        }), "public clip decodes an inline thumbnail");
+        onMain(() -> described((View) named(root(screen), image.content()).getParent(), "剪輯圖片縮圖").performClick());
+        await(() -> onMain(() -> dialog(screen) != null
+                && find(dialogRoot(screen), view -> view instanceof ZoomImage) != null), "fullscreen image");
+        await(() -> onMain(() -> {
+            View photo = find(dialogRoot(screen), view -> view instanceof ZoomImage);
+            return photo.getHeight() >= root(screen).getHeight() * 0.65;
+        }), "image fills viewer body");
+        ZoomImage photo = onMain(() -> (ZoomImage) find(dialogRoot(screen), view -> view instanceof ZoomImage));
+        float base = onMain(() -> scale(photo));
+        runOnMainSync(() -> {
+            long now = SystemClock.uptimeMillis();
+            for (int tap = 0; tap < 2; tap++) {
+                tap(photo, now + tap * 90, MotionEvent.ACTION_DOWN);
+                tap(photo, now + tap * 90 + 40, MotionEvent.ACTION_UP);
+            }
+        });
+        check(onMain(() -> scale(photo) > base), "double tap zooms");
+        onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_NEUTRAL).performClick());
+        check(onMain(() -> scale(photo) == base), "reset zoom");
+        onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+        await(() -> onMain(screen::hasWindowFocus), "image viewer returns focus to the clip list");
+    }
+
     private void inspectClipPreview(MarkdownPreview web, String expected) {
         await(() -> previewHas(web,
                 "(document.querySelector('blockquote strong') || {}).textContent === '" + expected + "'"
@@ -1067,6 +1083,7 @@ public final class PinbaoRegression extends Instrumentation {
         Point box = webPoint(web, selector);
         long onset = SystemClock.uptimeMillis();
         dragEvent(onset, MotionEvent.ACTION_DOWN, box);
+        SystemClock.sleep(60);
         dragEvent(onset, MotionEvent.ACTION_UP, box);
         await(() -> previewHas(web, "pending === null && (" + selector + ").checked === " + checked),
                 "task click changes and acknowledges the check state");
