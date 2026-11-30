@@ -71,7 +71,7 @@ public final class MainActivity extends Activity {
     private static final int ENABLE_LOCK = 12;
     private static final String SENSITIVE = "android.content.extra.IS_SENSITIVE";
     private static final String VERIFIED_COPY = "dev.local.clipvault.VERIFIED_COPY";
-    private static final String[] FILTERS = {"全部", "文字", "連結", "圖片", "清單"};
+    private static final String[] FILTERS = {"全部", "文字", "連結", "圖片", "清單", "私密"};
     private static final int[] RETENTION = {7, 30, 90, 0};
     private static final String[] RETENTION_NAMES = {"7 天", "30 天", "90 天", "永久保留"};
     private static final ExecutorService WORK = Executors.newSingleThreadExecutor();
@@ -288,18 +288,28 @@ public final class MainActivity extends Activity {
 
         HorizontalScrollView strip = new HorizontalScrollView(this);
         strip.setHorizontalScrollBarEnabled(false);
+        strip.setFillViewport(true);
         LinearLayout chips = row();
         filters.clear();
+        int chipWidth = dp(48);
+        int chipHeight = dp(48);
         for (int i = 0; i < FILTERS.length; i++) {
             int selected = i;
             Button chip = button(FILTERS[i], surfaceSoft, accent, () -> {
                 filter = selected;
                 render();
             });
-            LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-2, dp(48));
-            layout.rightMargin = dp(6);
-            chips.addView(chip, layout);
+            chip.setSingleLine(true);
+            chip.setPadding(dp(6), 0, dp(6), 0);
+            chipWidth = Math.max(chipWidth, (int) Math.ceil(chip.getPaint().measureText(FILTERS[i])) + dp(12));
+            var font = chip.getPaint().getFontMetrics();
+            chipHeight = Math.max(chipHeight, (int) Math.ceil(font.bottom - font.top) + dp(8));
             filters.add(chip);
+        }
+        for (int i = 0; i < filters.size(); i++) {
+            LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(chipWidth, chipHeight, 1);
+            if (i > 0) layout.setMarginStart(dp(3));
+            chips.addView(filters.get(i), layout);
         }
         strip.addView(chips);
         toolbar.addView(strip, margins(-1, -2, 0, 2));
@@ -478,12 +488,15 @@ public final class MainActivity extends Activity {
     }
 
     private boolean matchesFilter(Vault.Entry entry) {
-        return switch (FILTERS[filter]) {
-            case "全部" -> true;
-            case "連結" -> !entry.url().isEmpty();
-            case "文字" -> !entry.attachment();
-            case "清單" -> entry.format().listStyle() != null;
-            default -> FILTERS[filter].equals(entry.type());
+        String category = FILTERS[filter];
+        if (category.equals("全部")) return true;
+        if (category.equals("私密")) return entry.sensitive();
+        if (entry.sensitive()) return false;
+        String type = entry.type();
+        return switch (category) {
+            case "連結" -> type.equals("網址") || type.equals("影片");
+            case "文字" -> type.equals("Markdown");
+            default -> category.equals(type);
         };
     }
 

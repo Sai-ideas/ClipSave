@@ -414,11 +414,15 @@ public final class PinbaoRegression extends Instrumentation {
         String privateItem = "私密篩選 " + marker;
         String privateTitle = "私密清單 " + marker;
         String markdownBody = "- [ ] Markdown 篩選 " + marker;
+        String website = "https://example.invalid/" + marker;
+        String video = "https://youtu.be/M7lc1UVf-VE?fixture=" + marker;
         var filterFixtures = List.of(
                 vault.addText("- [ ] " + orderedItem, ordered.format, false, ""),
                 vault.addText("- [ ] " + bulletItem, bullets.format, false, ""),
                 vault.addText("- [ ] " + privateItem, tasks.format, true, privateTitle),
-                vault.addText(markdownBody, TextFormat.MARKDOWN_CARD, false, ""));
+                vault.addText(markdownBody, website, TextFormat.MARKDOWN_CARD, false, ""),
+                vault.addText(website, "", TextFormat.MARKDOWN_CARD, false, ""),
+                vault.addText(video, TextFormat.URL, false, ""));
 
         MainActivity screen = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
@@ -476,12 +480,27 @@ public final class PinbaoRegression extends Instrumentation {
                     && !box.isChecked() && screen.canAct()), "the native checkbox changes the saved clip");
             check(!Checklist.items(vault.entry(created.id()).content()).get(0).checked(),
                     "native checkbox is persisted");
-            check(onMain(() -> named(root(screen), markdownBody) != null), "Markdown list syntax is visible under All");
+            await(() -> onMain(() -> button(root(screen), "全部").getWidth() > 0), "filter buttons laid out");
+            runOnMainSync(() -> checkFilterLayout(screen));
+            check(onMain(() -> named(root(screen), markdownBody) != null && named(root(screen), privateTitle) != null
+                    && named(root(screen), privateItem) == null), "All shows both Markdown and the masked private card");
+            onMain(() -> button(root(screen), "文字").performClick());
+            check(onMain(() -> named(root(screen), markdownBody) != null && named(root(screen), item) == null
+                    && named(root(screen), website) == null && named(root(screen), video) == null
+                    && named(root(screen), privateTitle) == null), "Text shows only public text and Markdown cards");
+            onMain(() -> button(root(screen), "連結").performClick());
+            check(onMain(() -> named(root(screen), website) != null && named(root(screen), video) != null
+                    && named(root(screen), markdownBody) == null && named(root(screen), privateTitle) == null),
+                    "Links shows website and video cards rather than cards with only a primary link attribute");
+            onMain(() -> button(root(screen), "私密").performClick());
+            check(onMain(() -> named(root(screen), privateTitle) != null && named(root(screen), privateItem) == null
+                    && named(root(screen), markdownBody) == null && named(root(screen), item) == null),
+                    "Private shows only masked private cards");
             onMain(() -> button(root(screen), "清單").performClick());
             check(onMain(() -> named(root(screen), "1. " + orderedItem) != null
                     && named(root(screen), "• " + bulletItem) != null && named(root(screen), item) != null
-                    && named(root(screen), markdownBody) == null && named(root(screen), privateTitle) != null
-                    && named(root(screen), privateItem) == null), "List filter includes all list styles with private content masked");
+                    && named(root(screen), markdownBody) == null && named(root(screen), privateTitle) == null),
+                    "List includes all public list styles and leaves private lists out");
             runOnMainSync(() -> ((EditText) find(root(screen), view -> view instanceof EditText)).setText("有序篩選"));
             check(onMain(() -> named(root(screen), "1. " + orderedItem) != null
                     && named(root(screen), "• " + bulletItem) == null && named(root(screen), item) == null),
@@ -491,6 +510,22 @@ public final class PinbaoRegression extends Instrumentation {
             for (Vault.Entry fixture : filterFixtures) vault.delete(fixture.id());
             if (draft != null) vault.deleteDraft(vault.draft(draft.id()));
             if (created != null) vault.delete(created.id());
+        }
+    }
+
+    private static void checkFilterLayout(MainActivity screen) {
+        View first = button(root(screen), "全部");
+        ViewGroup row = (ViewGroup) first.getParent();
+        View viewport = (View) row.getParent();
+        check(row.getChildCount() == 6, "six classification buttons");
+        for (int index = 0; index < row.getChildCount(); index++) {
+            View chip = row.getChildAt(index);
+            check(chip.getWidth() >= screen.dp(48) && chip.getHeight() >= screen.dp(48)
+                    && Math.abs(chip.getWidth() - first.getWidth()) <= 1, "equal buttons with 48 dp touch targets");
+        }
+        var config = screen.getResources().getConfiguration();
+        if (config.fontScale == 1f && config.screenWidthDp >= 360) {
+            check(row.getWidth() == viewport.getWidth(), "all six buttons fill the viewport without scrolling");
         }
     }
 
