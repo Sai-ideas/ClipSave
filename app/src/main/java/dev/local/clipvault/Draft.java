@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -135,7 +136,7 @@ record Draft(String id, String title, List<Block> blocks, long updatedAt,
         ArrayList<Block> next = new ArrayList<>(blocks);
         Block block = next.get(index);
         next.set(index, new Block(block.id(), block.sourceId(), block.mime(), block.content(), block.bytes(),
-                block.sensitive(), !block.expanded(), block.format()));
+                block.sensitive(), !block.expanded(), block.format(), block.images()));
         return new Draft(id, title, next, updatedAt, manualLock, groups);
     }
 
@@ -206,7 +207,16 @@ record Draft(String id, String title, List<Block> blocks, long updatedAt,
     }
 
     record Block(String id, String sourceId, String mime, String content, int bytes, boolean sensitive,
-                 boolean expanded, TextFormat format) {
+                 boolean expanded, TextFormat format, Map<String, Vault.ImageRef> images) {
+        Block {
+            images = Vault.ImageRef.immutable(images);
+        }
+
+        Block(String id, String sourceId, String mime, String content, int bytes, boolean sensitive,
+              boolean expanded, TextFormat format) {
+            this(id, sourceId, mime, content, bytes, sensitive, expanded, format, Collections.emptyMap());
+        }
+
         static final String PARAGRAPH = "text/plain";
         static final String HEADING = "text/heading";
 
@@ -245,7 +255,7 @@ record Draft(String id, String title, List<Block> blocks, long updatedAt,
 
         static Block fromClip(Vault.Entry source) {
             return new Block(UUID.randomUUID().toString(), source.id(), source.mime(), source.content(),
-                    source.bytes(), source.sensitive(), false, source.format());
+                    source.bytes(), source.sensitive(), false, source.format(), source.images());
         }
 
         boolean image() { return mime.startsWith("image/"); }
@@ -279,17 +289,17 @@ record Draft(String id, String title, List<Block> blocks, long updatedAt,
         }
 
         Block withText(String value, TextFormat kind) {
-            return new Block(id, sourceId, mime, value, bytes, sensitive, expanded, kind);
+            return new Block(id, sourceId, mime, value, bytes, sensitive, expanded, kind, Article.keepImages(value, images));
         }
 
         Block protect() {
-            return new Block(id, sourceId, mime, content, bytes, true, expanded, format);
+            return new Block(id, sourceId, mime, content, bytes, true, expanded, format, images);
         }
 
         JSONObject toJson() throws Exception {
             return new JSONObject().put("id", id).put("sourceId", sourceId).put("mime", mime)
                     .put("content", content).put("bytes", bytes).put("sensitive", sensitive)
-                    .put("expanded", expanded).put("format", format.name());
+                    .put("expanded", expanded).put("format", format.name()).put("images", Vault.ImageRef.write(images));
         }
 
         static Block fromJson(JSONObject json, boolean legacySensitive) throws Exception {
@@ -302,7 +312,7 @@ record Draft(String id, String title, List<Block> blocks, long updatedAt,
             if (mime.equals(PARAGRAPH) && content.trim().isEmpty()) content = json.optString("url", "");
             TextFormat fallback = sourceId.isEmpty() ? TextFormat.PLAIN : TextFormat.LEGACY;
             return new Block(json.getString("id"), sourceId, mime, content, json.getInt("bytes"),
-                    sensitive, json.optBoolean("expanded"), TextFormat.stored(json.optString("format"), fallback));
+                    sensitive, json.optBoolean("expanded"), TextFormat.stored(json.optString("format"), fallback), Vault.ImageRef.read(json.optJSONObject("images")));
         }
     }
 }

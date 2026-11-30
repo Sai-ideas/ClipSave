@@ -15,12 +15,14 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.util.Collections;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.Locale;
 import java.util.UUID;
@@ -44,9 +46,46 @@ final class Vault {
     private static final long DAY = 86_400_000L;
     private static Vault instance;
 
+    record ImageRef(String id, int bytes) {
+        static Map<String, ImageRef> immutable(Map<String, ImageRef> images) {
+            return images.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(new HashMap<>(images));
+        }
+
+        static Map<String, ImageRef> read(JSONObject json) throws Exception {
+            if (json == null) return Collections.emptyMap();
+            Map<String, ImageRef> images = new HashMap<>();
+            var keys = json.keys();
+            while (keys.hasNext()) {
+                String path = keys.next();
+                JSONObject item = json.getJSONObject(path);
+                String id = UUID.fromString(item.getString("id")).toString();
+                images.put(path, new ImageRef(id, item.getInt("bytes")));
+            }
+            return images;
+        }
+
+        static JSONObject write(Map<String, ImageRef> images) throws Exception {
+            JSONObject result = new JSONObject();
+            for (var image : images.entrySet()) {
+                result.put(image.getKey(), new JSONObject().put("id", image.getValue().id())
+                        .put("bytes", image.getValue().bytes()));
+            }
+            return result;
+        }
+    }
+
     record Entry(String id, String mime, String content, long savedAt, int bytes,
                  boolean pinned, boolean starred, boolean sensitive, String tag, String title,
-                 String url, TextFormat format) {
+                 String url, TextFormat format, Map<String, ImageRef> images) {
+        Entry {
+            images = Vault.ImageRef.immutable(images);
+        }
+
+        Entry(String id, String mime, String content, long savedAt, int bytes, boolean pinned,
+              boolean starred, boolean sensitive, String tag, String title, String url, TextFormat format) {
+            this(id, mime, content, savedAt, bytes, pinned, starred, sensitive, tag, title, url, format, Collections.emptyMap());
+        }
+
         boolean attachment() { return !mime.equals("text/plain"); }
 
         String type() {
@@ -75,11 +114,11 @@ final class Vault {
         }
 
         Entry withOptions(boolean pin, boolean star, String label, String description) {
-            return new Entry(id, mime, content, savedAt, bytes, pin, star, sensitive, label, description, url, format);
+            return new Entry(id, mime, content, savedAt, bytes, pin, star, sensitive, label, description, url, format, images);
         }
 
         Entry protect(String description) {
-            return new Entry(id, mime, content, savedAt, bytes, pinned, starred, true, tag, description, url, format);
+            return new Entry(id, mime, content, savedAt, bytes, pinned, starred, true, tag, description, url, format, images);
         }
 
         JSONObject toJson() throws Exception {
@@ -87,7 +126,7 @@ final class Vault {
                     .put("id", id).put("mime", mime).put("content", content)
                     .put("savedAt", savedAt).put("bytes", bytes).put("pinned", pinned)
                     .put("starred", starred).put("sensitive", sensitive).put("tag", tag)
-                    .put("title", title).put("url", url).put("format", format.name());
+                    .put("title", title).put("url", url).put("format", format.name()).put("images", ImageRef.write(images));
         }
 
         static Entry fromJson(JSONObject json) throws Exception {
@@ -102,7 +141,7 @@ final class Vault {
                     json.getLong("savedAt"), json.getInt("bytes"), json.getBoolean("pinned"),
                     json.getBoolean("starred"), json.getBoolean("sensitive"), json.getString("tag"),
                     json.optString("title", json.optString("privateDescription", "")), url,
-                    TextFormat.stored(json.optString("format"), TextFormat.LEGACY));
+                    TextFormat.stored(json.optString("format"), TextFormat.LEGACY), ImageRef.read(json.optJSONObject("images")));
         }
     }
 
@@ -207,7 +246,7 @@ final class Vault {
             String keptTitle = old.sensitive() || !old.title().isEmpty() ? old.title() : title;
             Entry updated = new Entry(old.id(), old.mime(), text, now, 0, old.pinned(),
                     old.starred(), old.sensitive() || sensitive, old.tag(), keptTitle, url,
-                    format == TextFormat.MARKDOWN ? format : old.format());
+                    format == TextFormat.MARKDOWN ? format : old.format(), old.images());
             next.set(match, updated);
             commit(next, retention);
             return updated;
@@ -216,6 +255,25 @@ final class Vault {
                 false, false, sensitive, "", title, url, format);
         insert(next, entry);
         return entry;
+    }
+
+    synchronized void addCopiedArticle(Article.Copied article, boolean sensitive, String description) throws Exception {
+        String content = clipBody(article.body(), "");
+        load();
+        prune();
+        Map<String, Integer> stored = storedAttachments(entries, drafts);
+        for (ImageRef image : article.images().values()) {
+            if (!Integer.valueOf(image.bytes()).equals(stored.get(image.id())) || !file(image.id()).exists()) {
+                throw new Limit("文章圖片已無法讀取，請從拼報重新複製。");
+            }
+        }
+        Entry entry = new Entry(UUID.randomUUID().toString(), "text/plain", content, System.currentTimeMillis(), 0,
+                false, false, sensitive, "", normalizeTitle(description), "", TextFormat.MARKDOWN_CARD, article.images());
+        insert(new ArrayList<>(entries), entry);
+    }
+
+    synchronized byte[] inlineImage(ImageRef image) throws Exception {
+        return decrypt(new AtomicFile(file(image.id())).readFully(), image.id());
     }
 
     synchronized Entry entry(String id) throws Exception {
@@ -255,7 +313,7 @@ final class Vault {
     private void updateClip(Entry current, String content, String url, TextFormat format) throws Exception {
         Entry changed = new Entry(current.id(), current.mime(), content, current.savedAt(), current.bytes(),
                 current.pinned(), current.starred(), current.sensitive(), current.tag(),
-                current.title(), url, format);
+                current.title(), url, format, Article.keepImages(content, current.images()));
         if (!changed.equals(current)) update(changed);
     }
 
@@ -610,10 +668,12 @@ final class Vault {
         HashMap<String, Integer> retained = new HashMap<>();
         for (Entry entry : entries) {
             if (entry.attachment()) retained.put(entry.id(), entry.bytes());
+            for (ImageRef image : entry.images().values()) retained.put(image.id(), image.bytes());
         }
         for (Draft draft : drafts) {
             for (Draft.Block block : draft.blocks()) {
                 if (block.image()) retained.put(block.sourceId(), block.bytes());
+                for (ImageRef image : block.images().values()) retained.put(image.id(), image.bytes());
             }
         }
         return retained;

@@ -25,6 +25,7 @@ final class MarkdownMedia {
     static final String SCHEME = "clipsave-media";
     private static final int MAX_REQUESTS = 2;
     private static final ExecutorService FETCH = Executors.newFixedThreadPool(MAX_REQUESTS);
+    record Target(URI url, boolean image) {}
     static final String STYLE = """
             .media{padding:.75em;margin:.5em 0 1em;border-radius:.75em;background:var(--panel)}
             .media img{display:block;width:100%;height:12em;object-fit:contain;margin:.25em auto .5em}
@@ -32,18 +33,21 @@ final class MarkdownMedia {
             .media strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
             .media a{padding:.45em 0}
             .media [hidden]{display:none}
+            .media-image{display:block}
             .media-player{margin:.5em 0;padding-top:56.25%;background:#000;border-radius:.4em}
             """;
     static final String SCRIPT = """
-            const mediaCards = Array.from(document.querySelectorAll('p[data-media]'), link => {
+            const mediaCards = Array.from(document.querySelectorAll('[data-media]'), link => {
                 const [token, id, video, manual] = link.dataset.media.split('/');
-                const box = document.createElement('section');
+                const remoteImage = link.dataset.remoteImage;
+                const box = document.createElement(remoteImage ? 'span' : 'section');
                 box.className = 'media';
+                if (remoteImage) box.classList.add('media-image');
                 const title = document.createElement('strong');
-                title.textContent = video ? 'YouTube 影片' : '網站預覽';
+                title.textContent = remoteImage ? (link.alt || '圖片') : video ? 'YouTube 影片' : '網站預覽';
                 const status = document.createElement('small');
                 const cover = document.createElement('img');
-                cover.alt = '縮圖';
+                cover.alt = remoteImage ? title.textContent : '縮圖';
                 cover.hidden = true;
                 const load = document.createElement('a');
                 load.href = 'clipsave-media://load/' + token + '/' + id;
@@ -58,7 +62,15 @@ final class MarkdownMedia {
                 player.hidden = true;
                 box.append(title, toggle, player, cover, status, load);
                 if (video) cover.addEventListener('click', () => { location.href = toggle.href; });
-                link.after(box);
+                if (remoteImage) {
+                    const original = document.createElement('a');
+                    original.href = remoteImage;
+                    original.textContent = '開啟原圖';
+                    box.append(original);
+                    link.replaceWith(box);
+                } else {
+                    link.after(box);
+                }
                 return {box, title, status, cover, load, toggle, player, video, manual, state: 'new'};
             });
             const mediaCovers = [];
@@ -120,7 +132,7 @@ final class MarkdownMedia {
     private boolean active;
     private boolean scheduled;
     private String token;
-    private List<URI> links = List.of();
+    private List<Target> links = List.of();
     private WebView player;
     private int playing = -1;
 
@@ -136,7 +148,7 @@ final class MarkdownMedia {
 
     FrameLayout container() { return container; }
 
-    void setPage(String token, List<URI> links, boolean sensitive) {
+    void setPage(String token, List<Target> links, boolean sensitive) {
         this.token = token;
         this.links = links;
         this.sensitive = sensitive;
@@ -196,7 +208,7 @@ final class MarkdownMedia {
 
     private void request(int id) {
         if (!active || id < 0 || id >= links.size() || pending.size() >= MAX_REQUESTS || pending.containsKey(id)) return;
-        URI url = links.get(id);
+        Target target = links.get(id);
         show(id, "loading", "", "");
         Request request = new Request();
         pending.put(id, request);
@@ -205,13 +217,21 @@ final class MarkdownMedia {
             String image = "";
             String state = "failed";
             try {
-                LinkPreview.Result result = LinkPreview.load(url);
+                LinkPreview.Result result = target.image()
+                        ? new LinkPreview.Result("", LinkPreview.loadInlineImage(target.url()))
+                        : LinkPreview.load(target.url());
                 title = result.title();
                 Bitmap bitmap = result.thumbnail();
                 if (bitmap != null) {
                     ByteArrayOutputStream encoded = new ByteArrayOutputStream();
-                    if (bitmap.compress(Bitmap.CompressFormat.JPEG, 80, encoded)) {
-                        image = "data:image/jpeg;base64," + Base64.encodeToString(encoded.toByteArray(), Base64.NO_WRAP);
+                    try {
+                        Bitmap.CompressFormat format = android.os.Build.VERSION.SDK_INT >= 30
+                                ? Bitmap.CompressFormat.WEBP_LOSSY : Bitmap.CompressFormat.WEBP;
+                        if (bitmap.compress(format, 82, encoded)) {
+                            image = "data:image/webp;base64," + Base64.encodeToString(encoded.toByteArray(), Base64.NO_WRAP);
+                        }
+                    } finally {
+                        bitmap.recycle();
                     }
                 }
                 if (!title.isEmpty() || !image.isEmpty()) state = "ready";
@@ -235,7 +255,9 @@ final class MarkdownMedia {
     private void togglePlayer(int id) {
         boolean opening = id != playing;
         stopPlayer();
-        String video = LinkPreview.youtubeId(links.get(id));
+        Target target = links.get(id);
+        if (target.image()) return;
+        String video = LinkPreview.youtubeId(target.url());
         if (!opening || video.isEmpty()) return;
         activity.linkPreviews.stopPlaying();
         playing = id;

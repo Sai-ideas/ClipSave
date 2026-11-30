@@ -40,6 +40,7 @@ public final class PinbaoRegression extends Instrumentation {
     private boolean linksOnly;
     private boolean cardsOnly;
     private boolean markdownMediaOnly;
+    private boolean articleImagesOnly;
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
@@ -47,6 +48,7 @@ public final class PinbaoRegression extends Instrumentation {
         linksOnly = arguments != null && "links".equals(arguments.getString("scope"));
         cardsOnly = arguments != null && "cards".equals(arguments.getString("scope"));
         markdownMediaOnly = arguments != null && "markdown-media".equals(arguments.getString("scope"));
+        articleImagesOnly = arguments != null && "article-images".equals(arguments.getString("scope"));
         start();
     }
 
@@ -54,7 +56,7 @@ public final class PinbaoRegression extends Instrumentation {
         Bundle report = new Bundle();
         try {
             Vault vault = Vault.get(getTargetContext());
-            if (!contentOnly && !linksOnly && !cardsOnly && !markdownMediaOnly) {
+            if (!contentOnly && !linksOnly && !cardsOnly && !markdownMediaOnly && !articleImagesOnly) {
                 checklist();
                 arrangement();
                 privacy(vault, UUID.randomUUID().toString());
@@ -62,13 +64,17 @@ public final class PinbaoRegression extends Instrumentation {
                 reorder(vault, UUID.randomUUID().toString());
                 workspace(vault, UUID.randomUUID().toString());
             }
-            if (!linksOnly && !cardsOnly && !markdownMediaOnly) contentEditing(vault, UUID.randomUUID().toString());
-            if (!cardsOnly && !markdownMediaOnly) linkPreviews(vault, UUID.randomUUID().toString());
-            if (!linksOnly && !markdownMediaOnly) sharedCards(vault, UUID.randomUUID().toString());
-            if (!linksOnly && !cardsOnly) markdownMedia(vault, UUID.randomUUID().toString());
+            if (!articleImagesOnly) {
+                if (!linksOnly && !cardsOnly && !markdownMediaOnly) contentEditing(vault, UUID.randomUUID().toString());
+                if (!cardsOnly && !markdownMediaOnly) linkPreviews(vault, UUID.randomUUID().toString());
+                if (!linksOnly && !markdownMediaOnly) sharedCards(vault, UUID.randomUUID().toString());
+                if (!linksOnly && !cardsOnly) markdownMedia(vault, UUID.randomUUID().toString());
+            }
+            if (!linksOnly && !cardsOnly && !markdownMediaOnly) articleImages(vault, UUID.randomUUID().toString());
             var config = getTargetContext().getResources().getConfiguration();
             int dpi = getTargetContext().getResources().getDisplayMetrics().densityDpi;
-            String suite = markdownMediaOnly ? "Markdown media" : cardsOnly ? "shared cards" : linksOnly ? "URL and video preview"
+            String suite = articleImagesOnly ? "article image round trip" : markdownMediaOnly ? "Markdown media"
+                    : cardsOnly ? "shared cards" : linksOnly ? "URL and video preview"
                     : (contentOnly ? "" : "Pinbao, ") + "content editing, previews, and shared cards";
             report.putString("stream", "PASS " + suite + " at " + config.screenWidthDp
                     + "dp, font scale " + config.fontScale + ", density " + dpi + "dpi\n");
@@ -76,6 +82,81 @@ public final class PinbaoRegression extends Instrumentation {
         } catch (Throwable error) {
             report.putString("stream", android.util.Log.getStackTraceString(error));
             finish(Activity.RESULT_CANCELED, report);
+        }
+    }
+
+    private void articleImages(Vault vault, String marker) throws Exception {
+        var bitmap = android.graphics.Bitmap.createBitmap(20, 16, android.graphics.Bitmap.Config.ARGB_8888);
+        bitmap.eraseColor(Color.BLUE);
+        var bytes = new java.io.ByteArrayOutputStream();
+        bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, bytes);
+        bitmap.recycle();
+        Vault.Entry image = vault.addAttachment("image/png", marker + ".png", bytes.toByteArray(), false, "");
+        String remote = "https://127.0.0.1/image.png";
+        Vault.Entry source = vault.addText("- [ ] " + marker + "\n\n![外部圖](" + remote + ")",
+                TextFormat.MARKDOWN_CARD, false, "");
+        Draft draft = vault.createDraft("圖片往返 " + marker.replace("-", ""));
+        vault.addDraftClips(draft.id(), List.of(source.id(), image.id()), false);
+        Draft reinserted = vault.createDraft("再次插入 " + marker);
+        MainActivity activity = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        try {
+            await(() -> onMain(() -> activity.canAct() && action(activity, "拼報") != null), "article clip screen");
+            onMain(() -> action(activity, "拼報").performClick());
+            await(() -> onMain(() -> activity.canAct() && named(root(activity), draft.title()) != null), "article shelf");
+            onMain(() -> button((View) named(root(activity), draft.title()).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> activity.canAct() && action(activity, "複製全文") != null), "article workspace");
+            onMain(() -> action(activity, "複製全文").performClick());
+            var clipboard = activity.getSystemService(android.content.ClipboardManager.class);
+            await(() -> onMain(() -> {
+                var clip = clipboard.getPrimaryClip();
+                return activity.canAct() && clip != null && clip.getItemAt(0).getText() != null
+                        && clip.getItemAt(0).getText().toString().startsWith("# " + draft.title());
+            }), "article Markdown copied to the clipboard");
+            String body = onMain(() -> clipboard.getPrimaryClip().getItemAt(0).getText().toString());
+            onMain(() -> action(activity, "剪輯").performClick());
+            await(() -> onMain(() -> activity.canAct() && activity.hasWindowFocus()
+                    && action(activity, "儲存目前剪貼簿") != null), "ready to capture the copied article");
+            onMain(() -> action(activity, "儲存目前剪貼簿").performClick());
+            await(() -> onMain(() -> dialog(activity) != null && named(dialogRoot(activity),
+                    "將 Markdown 文章與圖片保存到本機加密資料庫。") != null), "capture recognizes the copied article and image");
+            onMain(() -> dialog(activity).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+            await(() -> onMain(() -> activity.canAct() && named(root(activity), body) != null), "stored article card visible");
+            Vault.Entry saved = vault.list().stream().filter(entry -> entry.content().equals(body)).findFirst().orElseThrow();
+            check(saved.format() == TextFormat.MARKDOWN_CARD && saved.images().size() == 1
+                    && Vault.Entry.fromJson(saved.toJson()).equals(saved), "copied Markdown and attachments persist together");
+            vault.delete(image.id());
+            vault.deleteDraft(vault.draft(draft.id()));
+            check(java.util.Arrays.equals(bytes.toByteArray(), vault.inlineImage(saved.images().values().iterator().next())),
+                    "recaptured image survives deleting the original card and the source draft");
+            onMain(() -> named(root(activity), body).performClick());
+            await(() -> onMain(() -> activity.markdownPreview != null), "saved Markdown reader");
+            MarkdownPreview viewer = onMain(() -> activity.markdownPreview);
+            await(() -> previewHas(viewer, "Array.from(document.images).some(i => i.naturalWidth === 20"
+                    + " && i.src.startsWith('data:image/webp;')) && document.querySelector('.media-image a:last-child').href === '"
+                    + remote + "' && mediaCards[0].state === 'failed'"),
+                    "retained image displays, while a blocked remote host leaves an external image link");
+            Draft inserted = vault.addDraftClips(reinserted.id(), List.of(saved.id()), false);
+            var zipped = new java.io.ByteArrayOutputStream();
+            Article.writeZip(vault, inserted, zipped);
+            try (var zip = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(zipped.toByteArray()))) {
+                check(zip.getNextEntry().getName().equals("article.md"), "ZIP starts with Markdown source");
+                check(zip.getNextEntry().getName().equals(saved.images().keySet().iterator().next()),
+                        "ZIP contains the named image");
+                var extracted = new java.io.ByteArrayOutputStream();
+                byte[] buffer = new byte[256];
+                for (int length; (length = zip.read(buffer)) != -1;) extracted.write(buffer, 0, length);
+                check(java.util.Arrays.equals(extracted.toByteArray(), bytes.toByteArray()), "ZIP includes its inline image");
+            }
+        } finally {
+            runOnMainSync(activity::finish);
+            for (Draft stored : vault.drafts()) {
+                if (stored.id().equals(draft.id()) || stored.id().equals(reinserted.id())) vault.deleteDraft(stored);
+            }
+            for (Vault.Entry entry : vault.list()) {
+                if (entry.id().equals(image.id()) || entry.id().equals(source.id())
+                        || entry.content().startsWith("# " + draft.title())) vault.delete(entry.id());
+            }
         }
     }
 
@@ -1254,7 +1335,7 @@ public final class PinbaoRegression extends Instrumentation {
             check(vault.entry(original.id()).sensitive() && vault.entry(original.id()).title().isEmpty(),
                     "protecting can clear exposed title");
             await(() -> onMain(screen::hasWindowFocus), "private clip screen focused");
-            runOnMainSync(() -> screen.copyArticle("私密拼報", value, true));
+            runOnMainSync(() -> screen.copyArticle("私密拼報", new Article.Copied(value, java.util.Collections.emptyMap()), true));
             android.content.ClipboardManager manager = screen.getSystemService(android.content.ClipboardManager.class);
             check(onMain(() -> isSensitiveClipboard(manager.getPrimaryClip())), "system clip stays sensitive");
             onMain(() -> action(screen, "儲存目前剪貼簿").performClick());

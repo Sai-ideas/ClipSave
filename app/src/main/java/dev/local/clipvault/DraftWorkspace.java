@@ -812,7 +812,7 @@ final class DraftWorkspace {
             case CHECKLIST -> ListCards.edit(activity, "", Checklist.Style.TASKS, draft.sensitive(),
                     (text, style) -> save.accept(text, style.format));
             case WEB -> activity.editCardUrl("", draft.sensitive(), text -> save.accept(text, TextFormat.URL));
-            case TEXT -> editMarkdown(draft, "", TextFormat.MARKDOWN_CARD, save);
+            case TEXT -> editMarkdown(draft, "", TextFormat.MARKDOWN_CARD, Collections.emptyMap(), save);
             default -> editText(kind.label, kind.hint, "", Vault.MAX_TEXT, kind.multiline,
                     text -> save.accept(text, TextFormat.PLAIN));
         }
@@ -828,15 +828,17 @@ final class DraftWorkspace {
         } else if (kind == Draft.Block.Kind.WEB) {
             activity.editCardUrl(block.content(), draft.sensitive(), text -> save.accept(text, TextFormat.URL));
         } else if (kind == Draft.Block.Kind.TEXT) {
-            editMarkdown(draft, block.content(), block.format(), save);
+            editMarkdown(draft, block.content(), block.format(), block.images(), save);
         } else {
             editText("編輯區塊", kind.hint, block.content(), Vault.MAX_TEXT, kind.multiline,
                     text -> save.accept(text, block.format()));
         }
     }
 
-    private void editMarkdown(Draft draft, String original, TextFormat format, BiConsumer<String, TextFormat> save) {
+    private void editMarkdown(Draft draft, String original, TextFormat format, Map<String, Vault.ImageRef> images,
+                              BiConsumer<String, TextFormat> save) {
         ContentEditor editor = new ContentEditor(activity, "輸入 Markdown 內文", original, Vault.MAX_TEXT, true);
+        editor.inlineImages(images);
         TextFormat editedFormat = format == TextFormat.MARKDOWN_CARD ? format : TextFormat.MARKDOWN;
         editor.enableReading(() -> {
             String value = editor.input.getText().toString();
@@ -990,7 +992,7 @@ final class DraftWorkspace {
                     });
             ContentEditor.fullscreen(activity, dialog);
             if (!draft.sensitive()) activity.keepPreviewWhileBackgrounded();
-            preview.render(article.text().source(), article.images(), article.text()::canToggle, draft.sensitive());
+            preview.render(article.text().source(), article::images, article.text()::canToggle, draft.sensitive());
         });
     }
 
@@ -1019,7 +1021,7 @@ final class DraftWorkspace {
     private Map<String, byte[]> articleImages(Draft draft, Map<String, Bitmap> cached) throws Exception {
         Map<String, Bitmap> bitmaps = loadImages(draft, cached, true);
         Map<String, String> names = Article.imageNames(draft);
-        Map<String, byte[]> result = new HashMap<>();
+        Map<String, byte[]> result = activity.previewImages(Article.inlineImages(draft));
         for (Map.Entry<String, Bitmap> image : bitmaps.entrySet()) {
             if (image.getValue() == null) continue;
             ByteArrayOutputStream encoded = new ByteArrayOutputStream();
@@ -1033,8 +1035,8 @@ final class DraftWorkspace {
     }
 
     private void copy(Draft draft) {
-        Runnable copy = () -> activity.runForeground(() -> Article.exportMarkdown(draft),
-                markdown -> activity.copyArticle("剪存文章", markdown, draft.sensitive()));
+        Runnable copy = () -> activity.runForeground(() -> Article.copy(draft),
+                article -> activity.copyArticle("剪存文章", article, draft.sensitive()));
         if (draft.sensitive()) {
             activity.confirm("複製私密拼報", "全文會寫入系統剪貼簿，可貼到其他 App。", "複製", copy);
         } else {

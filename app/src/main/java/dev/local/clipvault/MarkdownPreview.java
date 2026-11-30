@@ -40,6 +40,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.function.Consumer;
 import java.util.function.IntPredicate;
+import java.util.function.Supplier;
 
 final class MarkdownPreview extends WebView {
     private static final List<Extension> EXTENSIONS =
@@ -140,7 +141,7 @@ final class MarkdownPreview extends WebView {
         });
     }
 
-    void render(String source, Map<String, byte[]> localImages, IntPredicate editable, boolean sensitive) {
+    void render(String source, Supplier<Map<String, byte[]>> localImages, IntPredicate editable, boolean sensitive) {
         String ink = css(activity.getColor(R.color.vault_text));
         String accent = css(activity.getColor(R.color.vault_accent));
         String panel = css(activity.getColor(R.color.vault_surface_soft));
@@ -169,9 +170,9 @@ final class MarkdownPreview extends WebView {
         pendingRender = RENDERING.submit(() -> {
             String markup;
             Set<Integer> positions = new HashSet<>();
-            List<URI> links = new ArrayList<>();
+            List<MarkdownMedia.Target> links = new ArrayList<>();
             try {
-                markup = renderer(localImages, token, source, editable, positions, links, sensitive)
+                markup = renderer(localImages.get(), token, source, editable, positions, links, sensitive)
                         .render(parseForPreview(source));
             } catch (RuntimeException | StackOverflowError error) {
                 markup = "<p>無法預覽這段 Markdown。可以返回查看原文。</p>";
@@ -241,7 +242,7 @@ final class MarkdownPreview extends WebView {
     }
 
     private static HtmlRenderer renderer(Map<String, byte[]> images, String token, String source,
-                                         IntPredicate editable, Set<Integer> positions, List<URI> links,
+                                         IntPredicate editable, Set<Integer> positions, List<MarkdownMedia.Target> links,
                                          boolean sensitive) {
         Map<String, String> encoded = new HashMap<>();
         return HtmlRenderer.builder().escapeHtml(true).sanitizeUrls(true)
@@ -279,7 +280,7 @@ final class MarkdownPreview extends WebView {
                             String video = LinkPreview.youtubeId(url);
                             attributes.put("data-media", token + "/" + links.size() + "/" + video
                                     + "/" + (sensitive ? "1" : ""));
-                            links.add(url);
+                            links.add(new MarkdownMedia.Target(url, false));
                         }
                     }
                     if (!(node instanceof Image image) || !tag.equals("img")) return;
@@ -287,6 +288,12 @@ final class MarkdownPreview extends WebView {
                     byte[] local = images.get(destination);
                     if (local == null) {
                         attributes.remove("src");
+                        URI remote = links == null ? null : Article.webUri(destination);
+                        if (remote != null) {
+                            attributes.put("data-media", token + "/" + links.size() + "//" + (sensitive ? "1" : ""));
+                            attributes.put("data-remote-image", remote.toASCIIString());
+                            links.add(new MarkdownMedia.Target(remote, true));
+                        }
                     } else {
                         attributes.put("src", encoded.computeIfAbsent(destination, ignored ->
                                 "data:image/webp;base64," + Base64.encodeToString(local, Base64.NO_WRAP)));

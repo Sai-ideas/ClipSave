@@ -18,14 +18,18 @@ import org.nibor.autolink.LinkType;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -82,8 +86,11 @@ final class Article {
     }
 
     private static String render(Draft draft, Consumer<BlockRange> taskRange) {
+        return render(draft, taskRange, imageNames(draft));
+    }
+
+    private static String render(Draft draft, Consumer<BlockRange> taskRange, Map<String, String> names) {
         StringBuilder result = new StringBuilder("# ").append(escapeLiteral(draft.title()));
-        HashMap<String, String> names = imageNames(draft);
         for (int index = 0; index < draft.blocks().size(); index++) {
             Draft.Block block = draft.blocks().get(index);
             result.append("\n\n");
@@ -103,6 +110,43 @@ final class Article {
 
     static String exportMarkdown(Draft draft) {
         return linkProse(render(draft));
+    }
+
+    record Copied(String body, Map<String, Vault.ImageRef> images) {}
+
+    static Copied copy(Draft draft) {
+        Map<String, String> names = imageNames(draft);
+        Map<String, Vault.ImageRef> images = inlineImages(draft);
+        // The copied article can later share a draft with other articles using the same numbered paths.
+        String prefix = "images/" + UUID.randomUUID() + "-";
+        names.replaceAll((id, path) -> prefix + path.substring("images/".length()));
+        for (Draft.Block block : draft.blocks()) {
+            if (block.image()) images.put(names.get(block.sourceId()), new Vault.ImageRef(block.sourceId(), block.bytes()));
+        }
+        return new Copied(linkProse(render(draft, null, names)), Vault.ImageRef.immutable(images));
+    }
+
+    static Map<String, Vault.ImageRef> inlineImages(Draft draft) {
+        Map<String, Vault.ImageRef> images = new LinkedHashMap<>();
+        for (Draft.Block block : draft.blocks()) images.putAll(block.images());
+        return images;
+    }
+
+    static Map<String, Vault.ImageRef> keepImages(String source, Map<String, Vault.ImageRef> existing) {
+        if (existing.isEmpty()) return existing;
+        Map<String, Vault.ImageRef> used = new HashMap<>();
+        for (Node node = SOURCE_PARSER.parse(source); node != null; node = nextNode(node)) {
+            if (node instanceof Image image && existing.containsKey(image.getDestination())) {
+                used.put(image.getDestination(), existing.get(image.getDestination()));
+            }
+        }
+        return used;
+    }
+
+    private static Node nextNode(Node node) {
+        if (node.getFirstChild() != null) return node.getFirstChild();
+        while (node != null && node.getNext() == null) node = node.getParent();
+        return node == null ? null : node.getNext();
     }
 
     static String linkProse(String source) {
@@ -188,7 +232,7 @@ final class Article {
                 ? webUri(link.getDestination()) : null;
     }
 
-    private static URI webUri(String address) {
+    static URI webUri(String address) {
         if (!Vault.isWebLink(address)) return null;
         URI url = URI.create(address.trim());
         return url.getRawUserInfo() == null ? url : null;
@@ -278,6 +322,14 @@ final class Article {
                 byte[] bytes = vault.draftImage(draft, block);
                 try {
                     write(zip, names.get(block.sourceId()), bytes);
+                } finally {
+                    Arrays.fill(bytes, (byte) 0);
+                }
+            }
+            for (var image : inlineImages(draft).entrySet()) {
+                byte[] bytes = vault.inlineImage(image.getValue());
+                try {
+                    write(zip, image.getKey(), bytes);
                 } finally {
                     Arrays.fill(bytes, (byte) 0);
                 }

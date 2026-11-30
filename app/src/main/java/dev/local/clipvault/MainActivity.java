@@ -56,6 +56,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -77,6 +79,7 @@ public final class MainActivity extends Activity {
     private Vault vault;
     private ClipboardManager clipboard;
     private ClipboardReceipt clipboardReceipt;
+    private static ArticleClipboard copiedArticle;
     private SharedPreferences preferences;
     private LinearLayout root;
     private LinearLayout results;
@@ -623,21 +626,25 @@ public final class MainActivity extends Activity {
 
     private record Snapshot(List<Vault.Entry> entries, int days) {}
     private record Capture(String text, Uri uri, String mime, boolean sensitive, boolean fromSelection,
-                           boolean allowGeneralCopy) {
+                           boolean allowGeneralCopy, Article.Copied article) {
         Capture(String text, Uri uri, String mime, boolean sensitive) {
-            this(text, uri, mime, sensitive, false, false);
+            this(text, uri, mime, sensitive, false, false, null);
         }
     }
 
+    private record ArticleClipboard(ClipboardReceipt receipt, Article.Copied article, boolean sensitive) {}
+
     private record ClipboardReceipt(String token, long timestamp, String text, Uri uri) {
-        boolean matches(ClipData clip) {
-            ClipDescription description = clip.getDescription();
+        boolean matches(ClipDescription description) {
+            if (description == null || timestamp <= 0) return false;
             PersistableBundle extras = description.getExtras();
-            if (clip.getItemCount() != 1 || extras == null || timestamp <= 0
-                    || timestamp != description.getTimestamp() || !token.equals(extras.getString(VERIFIED_COPY))) {
-                return false;
-            }
-            return java.util.Objects.equals(text, clipboardText(clip.getItemAt(0)))
+            return extras != null && timestamp == description.getTimestamp()
+                    && token.equals(extras.getString(VERIFIED_COPY));
+        }
+
+        boolean matches(ClipData clip) {
+            return clip.getItemCount() == 1 && matches(clip.getDescription())
+                    && java.util.Objects.equals(text, clipboardText(clip.getItemAt(0)))
                     && java.util.Objects.equals(uri, clip.getItemAt(0).getUri());
         }
     }
@@ -645,6 +652,16 @@ public final class MainActivity extends Activity {
     private static String clipboardText(ClipData.Item item) {
         CharSequence text = item.getText();
         return text == null ? null : text.toString();
+    }
+
+    private ArticleClipboard matchingArticle(String body) {
+        ArticleClipboard article = copiedArticle;
+        if (article == null || !article.article().body().equals(body)) return null;
+        try {
+            return article.receipt().matches(clipboard.getPrimaryClipDescription()) ? article : null;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
     }
 
     private static boolean isImportIntent(Intent intent) {
@@ -663,11 +680,16 @@ public final class MainActivity extends Activity {
             ClipDescription description = clip.getDescription();
             PersistableBundle extras = description.getExtras();
             boolean sensitive = extras != null && extras.getBoolean(SENSITIVE);
-            boolean allowGeneral = sensitive && clipboardReceipt != null && clipboardReceipt.matches(clip);
+            ArticleClipboard article = copiedArticle;
+            if (article != null && !article.receipt().matches(clip)) copiedArticle = article = null;
+            sensitive |= article != null && article.sensitive();
+            boolean allowGeneral = sensitive && (article != null
+                    || (clipboardReceipt != null && clipboardReceipt.matches(clip)));
             if (!allowGeneral) clipboardReceipt = null;
             CharSequence value = item.getText();
             if (value != null && value.length() > 0) {
-                offer(new Capture(value.toString(), null, null, sensitive, false, allowGeneral));
+                offer(new Capture(value.toString(), null, null, sensitive, false, allowGeneral,
+                        article == null ? null : article.article()));
             } else if (isContent(item.getUri())) {
                 String mime = null;
                 for (int i = 0; i < description.getMimeTypeCount(); i++) {
@@ -677,7 +699,7 @@ public final class MainActivity extends Activity {
                         break;
                     }
                 }
-                offer(new Capture(null, item.getUri(), mime, sensitive, false, allowGeneral));
+                offer(new Capture(null, item.getUri(), mime, sensitive, false, allowGeneral, null));
             } else {
                 toast("支援文字、網址與圖片。");
             }
@@ -724,6 +746,14 @@ public final class MainActivity extends Activity {
         TextFormat originalFormat = entry == null ? TextFormat.MARKDOWN_CARD : entry.format();
         TextFormat editedFormat = originalFormat == TextFormat.MARKDOWN_CARD ? originalFormat : TextFormat.MARKDOWN;
         ContentEditor editor = new ContentEditor(this, "輸入 Markdown 內文", original, Vault.MAX_TEXT, true);
+        if (entry != null) {
+            editor.inlineImages(entry.images());
+        } else {
+            editor.inlineImages(() -> {
+                ArticleClipboard article = matchingArticle(editor.input.getText().toString());
+                return article == null || article.sensitive() ? Collections.emptyMap() : article.article().images();
+            });
+        }
         editor.enableReading(() -> {
             String value = editor.input.getText().toString();
             String source = value.trim().isEmpty() ? primary : value;
@@ -733,8 +763,10 @@ public final class MainActivity extends Activity {
                 () -> entry != null && entry.sensitive(), () -> !primary.isEmpty(), value -> {
                     String content = value.trim().isEmpty() ? primary : value;
                     TextFormat format = original.equals(content) ? originalFormat : editedFormat;
+                    ArticleClipboard article = entry == null ? matchingArticle(content) : null;
                     saveEditor(() -> {
-                        if (entry == null) vault.addText(content, format, false, "");
+                        if (article != null) vault.addCopiedArticle(article.article(), article.sensitive(), "");
+                        else if (entry == null) vault.addText(content, format, false, "");
                         else vault.updateText(entry.id(), content, format);
                         return null;
                     }, entry == null ? "已儲存" : "已更新內容");
@@ -787,7 +819,7 @@ public final class MainActivity extends Activity {
                 CharSequence value = share.getCharSequenceExtra(
                         fromSelection ? Intent.EXTRA_PROCESS_TEXT : Intent.EXTRA_TEXT);
                 if (value != null) {
-                    offer(new Capture(value.toString(), null, null, sensitive, fromSelection, false));
+                    offer(new Capture(value.toString(), null, null, sensitive, fromSelection, false, null));
                     return;
                 }
             } else if (Vault.supportsAttachment(mime)) {
@@ -813,7 +845,9 @@ public final class MainActivity extends Activity {
             return;
         }
         LinearLayout body = dialogBody();
-        String message = capture.uri() != null ? "將附件複製到本機加密資料庫。"
+        String message = capture.article() != null && !capture.article().images().isEmpty()
+                ? "將 Markdown 文章與圖片保存到本機加密資料庫。"
+                : capture.uri() != null ? "將附件複製到本機加密資料庫。"
                 : "將這段文字保存到本機加密資料庫。";
         body.addView(text(message, 16, ink, false));
         CheckBox mask = checkbox("標為私密", capture.sensitive());
@@ -831,6 +865,7 @@ public final class MainActivity extends Activity {
     private void save(Capture capture, boolean sensitive, String description) {
         mutate(() -> {
             if (capture.uri() != null) importAttachment(capture.uri(), capture.mime(), sensitive, description);
+            else if (capture.article() != null) vault.addCopiedArticle(capture.article(), sensitive, description);
             else if (capture.allowGeneralCopy() && !sensitive) vault.addGeneralCopy(capture.text());
             else vault.addText(capture.text(), sensitive, description);
             return null;
@@ -894,7 +929,8 @@ public final class MainActivity extends Activity {
                             new ClipData.Item(AttachmentProvider.uri(this, entry.id())))
                     : ClipData.newPlainText("剪存", entry.format().listStyle() == null ? entry.content()
                             : Checklist.display(Checklist.items(entry.content()), entry.format().listStyle(), true));
-            writeClipboard(clip, entry.sensitive());
+            Article.Copied article = entry.images().isEmpty() ? null : new Article.Copied(entry.content(), entry.images());
+            writeClipboard(clip, entry.sensitive(), article);
             if (Build.VERSION.SDK_INT < 33) toast("已複製到系統剪貼簿。");
         } catch (RuntimeException error) {
             toast("無法複製這筆剪輯。");
@@ -960,6 +996,26 @@ public final class MainActivity extends Activity {
 
     Bitmap loadCardImage(String id) throws Exception {
         return decodeImage(vault.attachmentData(id), 480);
+    }
+
+    Map<String, byte[]> previewImages(Map<String, Vault.ImageRef> images) {
+        var result = new HashMap<String, byte[]>();
+        for (var item : images.entrySet()) {
+            if (Thread.currentThread().isInterrupted()) break;
+            try {
+                Bitmap bitmap = decodeImage(vault.inlineImage(item.getValue()), 480);
+                try {
+                    var encoded = new java.io.ByteArrayOutputStream();
+                    if (bitmap.compress(Build.VERSION.SDK_INT >= 30 ? Bitmap.CompressFormat.WEBP_LOSSY
+                            : Bitmap.CompressFormat.WEBP, 82, encoded)) result.put(item.getKey(), encoded.toByteArray());
+                } finally {
+                    bitmap.recycle();
+                }
+            } catch (Exception ignored) {
+                // A missing image leaves the Markdown's alternate text readable.
+            }
+        }
+        return result;
     }
 
     Bitmap decodeViewImage(byte[] bytes) throws Vault.Limit {
@@ -1292,27 +1348,29 @@ public final class MainActivity extends Activity {
         return resumed && !locked && !busy;
     }
 
-    void copyArticle(String title, String body, boolean sensitive) {
+    void copyArticle(String title, Article.Copied article, boolean sensitive) {
         try {
-            ClipData clip = ClipData.newPlainText(title, body);
-            writeClipboard(clip, sensitive);
+            ClipData clip = ClipData.newPlainText(title, article.body());
+            writeClipboard(clip, sensitive, article);
             if (Build.VERSION.SDK_INT < 33) toast("已複製文章文字。");
         } catch (RuntimeException error) {
             toast("文章過長，請改用匯出。");
         }
     }
 
-    private void writeClipboard(ClipData clip, boolean sensitive) {
+    private void writeClipboard(ClipData clip, boolean sensitive, Article.Copied article) {
         clipboardReceipt = null;
-        String token = sensitive ? java.util.UUID.randomUUID().toString() : "";
-        if (sensitive) {
+        copiedArticle = null;
+        boolean track = sensitive || article != null;
+        String token = track ? java.util.UUID.randomUUID().toString() : "";
+        if (track) {
             PersistableBundle options = new PersistableBundle();
-            options.putBoolean(SENSITIVE, true);
+            if (sensitive) options.putBoolean(SENSITIVE, true);
             options.putString(VERIFIED_COPY, token);
             clip.getDescription().setExtras(options);
         }
         clipboard.setPrimaryClip(clip);
-        if (!sensitive) return;
+        if (!track) return;
 
         // A platform timestamp ties the receipt to this write even if an app reuses the extras.
         try {
@@ -1320,7 +1378,9 @@ public final class MainActivity extends Activity {
             PersistableBundle extras = stored == null ? null : stored.getExtras();
             if (extras != null && token.equals(extras.getString(VERIFIED_COPY))) {
                 ClipData.Item item = clip.getItemAt(0);
-                clipboardReceipt = new ClipboardReceipt(token, stored.getTimestamp(), clipboardText(item), item.getUri());
+                ClipboardReceipt receipt = new ClipboardReceipt(token, stored.getTimestamp(), clipboardText(item), item.getUri());
+                if (sensitive) clipboardReceipt = receipt;
+                if (article != null) copiedArticle = new ArticleClipboard(receipt, article, sensitive);
             }
         } catch (RuntimeException ignored) {
             // The system already holds the sensitive clip; it can still be captured as private.

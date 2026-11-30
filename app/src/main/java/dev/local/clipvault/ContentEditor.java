@@ -16,10 +16,11 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 
+import java.util.Collections;
+import java.util.Map;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import java.util.Collections;
 
 final class ContentEditor {
     final LinearLayout body;
@@ -35,6 +36,7 @@ final class ContentEditor {
     private AlertDialog dialog;
     private boolean startReading;
     private boolean sensitive;
+    private Supplier<Map<String, Vault.ImageRef>> images = Collections::emptyMap;
 
     ContentEditor(MainActivity activity, String hint, String original, int limit, boolean multiline) {
         this.activity = activity;
@@ -51,6 +53,10 @@ final class ContentEditor {
         content.addView(input, new FrameLayout.LayoutParams(-1, multiline ? -1 : -2));
         body.addView(content, new LinearLayout.LayoutParams(-1, multiline ? 0 : -2, multiline ? 1 : 0));
     }
+
+    void inlineImages(Map<String, Vault.ImageRef> images) { this.images = () -> images; }
+
+    void inlineImages(Supplier<Map<String, Vault.ImageRef>> images) { this.images = images; }
 
     void enableReading(Supplier<String> source, boolean initiallyReading) {
         readingSource = source;
@@ -156,7 +162,9 @@ final class ContentEditor {
                 complete.accept(true);
             });
             content.addView(preview.container(), new FrameLayout.LayoutParams(-1, -1));
-            preview.render(source, Collections.emptyMap(), position -> editable, sensitive);
+            Map<String, Vault.ImageRef> localImages = images.get();
+            preview.render(source, () -> activity.previewImages(Article.keepImages(source, localImages)),
+                    position -> editable, sensitive);
         } else if (!reading) {
             closePreview();
         }
