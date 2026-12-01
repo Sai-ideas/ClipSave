@@ -57,6 +57,7 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.concurrent.Callable;
@@ -77,6 +78,12 @@ public final class MainActivity extends Activity {
     private static final ExecutorService WORK = Executors.newSingleThreadExecutor();
 
     private final ArrayList<Button> filters = new ArrayList<>();
+    private final CardSelection clipSelection = new CardSelection();
+    private ClipBoard board = ClipBoard.initial();
+    private String activeColumn = board.first().id();
+    private LinearLayout statusTabs;
+    private LinearLayout selectionBar;
+    private List<ClipBoard.Column> shownColumns = Collections.emptyList();
     private Vault vault;
     private ClipboardManager clipboard;
     private ClipboardReceipt clipboardReceipt;
@@ -90,6 +97,7 @@ public final class MainActivity extends Activity {
     private TextView listTitle;
     private TextView listCount;
     private List<Vault.Entry> entries = Collections.emptyList();
+    private LinearLayout undoBar;
     private AlertDialog dialog;
     private AlertDialog overlay;
     private boolean locked;
@@ -101,8 +109,10 @@ public final class MainActivity extends Activity {
     private int retentionDays = 30;
     private int screenVersion;
     private String search = "";
+    private EditText searchInput;
     private Intent pendingShare;
     private Uri pendingFile;
+    private String pendingFileColumn;
     private PrivateAction privateAction;
     private boolean privateDialog;
     private boolean editingDialog;
@@ -243,12 +253,18 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
+        if (!workspace.active() && clipSelection.active()) {
+            clipSelection.exit();
+            render();
+            return;
+        }
         if (linkPreviews.goBack()) return;
         if (!workspace.goBack()) super.onBackPressed();
     }
 
     private void showHome() {
         workspace.deactivate();
+        clipSelection.exit();
         LinearLayout toolbar = toolbarContainer();
         LinearLayout header = row();
         TextView title = text("剪輯", 20, ink, true);
@@ -256,7 +272,8 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams heading = new LinearLayout.LayoutParams(0, -2, 1);
         heading.setMarginStart(dp(8));
         header.addView(title, heading);
-        header.addView(toolbarControl("設定", "剪存設定", this::settings));
+        header.addView(toolbarControl("欄位", "管理狀態欄", () -> new ClipBoardEditor(this, board).show()));
+        header.addView(toolbarControl("更多", "剪輯更多", this::clipMenu));
         toolbar.addView(header);
 
         LinearLayout actions = row();
@@ -266,6 +283,7 @@ public final class MainActivity extends Activity {
         toolbar.addView(actions);
 
         EditText input = new EditText(this);
+        searchInput = input;
         input.setSingleLine(true);
         input.setTextSize(16);
         input.setTextColor(ink);
@@ -313,6 +331,15 @@ public final class MainActivity extends Activity {
         }
         strip.addView(chips);
         toolbar.addView(strip, margins(-1, -2, 0, 2));
+        HorizontalScrollView statuses = new HorizontalScrollView(this);
+        statuses.setFillViewport(true);
+        statuses.setHorizontalScrollBarEnabled(true);
+        statusTabs = row();
+        shownColumns = Collections.emptyList();
+        statuses.addView(statusTabs);
+        toolbar.addView(statuses, margins(-1, -2, 0, 2));
+        selectionBar = column();
+        toolbar.addView(selectionBar);
         LinearLayout page = newPage(toolbar, false);
         ((ScrollView) page.getParent()).setOnScrollChangeListener((view, x, y, oldX, oldY) ->
                 loadCardPreviews());
@@ -334,6 +361,7 @@ public final class MainActivity extends Activity {
 
     private void showLocked() {
         workspace.deactivate();
+        clipSelection.exit();
         startScreen();
         results = null;
         LinearLayout gate = column();
@@ -385,6 +413,40 @@ public final class MainActivity extends Activity {
         return control;
     }
 
+    LinearLayout selectionToolbar(CardSelection selection, List<String> available, Runnable redraw,
+                                  Runnable delete, Button group) {
+        LinearLayout bar = row();
+        TextView count = text("已選 " + selection.size() + " 張", 14, ink, true);
+        count.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        bar.addView(count, new LinearLayout.LayoutParams(0, -2, 1.3f));
+        Button all = addToolbarAction(bar, "全選", "全選目前結果", 1, () -> {
+            selection.selectAll(available);
+            redraw.run();
+        });
+        all.setEnabled(selection.size() < available.size());
+        Button clear = addToolbarAction(bar, "全不選", "取消全選", 1.2f, () -> {
+            selection.clear();
+            redraw.run();
+        });
+        clear.setEnabled(selection.size() != 0);
+        addToolbarAction(bar, "退出", "退出多選", 1, () -> {
+            selection.exit();
+            redraw.run();
+        });
+        if (group != null) bar.addView(group, new LinearLayout.LayoutParams(0, -2, 1));
+        Button remove = addToolbarAction(bar, "刪除", "刪除選取卡片", 1, delete);
+        remove.setEnabled(selection.size() != 0);
+        remove.setTextColor(getColor(R.color.vault_danger));
+        for (Button button : new Button[]{all, clear, group, remove}) {
+            if (button != null && !button.isEnabled()) button.setAlpha(.45f);
+        }
+        return bar;
+    }
+
+    void confirmCardDeletion(int count, String message, Runnable remove, boolean sensitive) {
+        confirm("刪除 " + count + " 張卡片", message, "刪除", remove, sensitive);
+    }
+
     private LinearLayout destinationBar(boolean pinbao) {
         LinearLayout bar = column();
         bar.setBackgroundColor(surface);
@@ -412,6 +474,7 @@ public final class MainActivity extends Activity {
     }
 
     private void startScreen() {
+        dismissUndo();
         dismissDialog();
         linkPreviews.background();
         linkPreviews.clearCards();
@@ -438,6 +501,7 @@ public final class MainActivity extends Activity {
 
     private void render() {
         if (results == null) return;
+        bindStatusTabs();
         for (int i = 0; i < filters.size(); i++) {
             Button chip = filters.get(i);
             chip.setTextColor(i == filter ? onAccent : ink);
@@ -449,6 +513,7 @@ public final class MainActivity extends Activity {
         cardImages.reset();
         results.removeAllViews();
         if (!loaded) {
+            selectionBar.removeAllViews();
             listCount.setText("");
             if (loadFailed) {
                 results.addView(text("無法開啟本機資料庫。", 15, muted, false));
@@ -459,26 +524,67 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        String query = search.trim().toLowerCase(Locale.ROOT);
-        int count = 0;
-        for (Vault.Entry entry : entries) {
-            if (!matchesFilter(entry)) continue;
-            if (!query.isEmpty() && (entry.sensitive()
-                    || (!entry.content().toLowerCase(Locale.ROOT).contains(query)
-                    && !entry.url().toLowerCase(Locale.ROOT).contains(query)
-                    && !entry.title().toLowerCase(Locale.ROOT).contains(query)
-                    && !entry.tag().toLowerCase(Locale.ROOT).contains(query)))) continue;
-            count++;
-            results.addView(card(entry), margins(-1, -2, 0, 8));
+        List<Vault.Entry> visible = visibleClips();
+        List<String> ids = new ArrayList<>();
+        for (Vault.Entry entry : visible) ids.add(entry.id());
+        clipSelection.retain(ids);
+        selectionBar.removeAllViews();
+        if (clipSelection.active()) {
+            selectionBar.addView(selectionToolbar(clipSelection, ids, this::render,
+                    () -> deleteClips(clipSelection.snapshot()), null));
         }
-        listCount.setText(count + " 筆");
+        for (Vault.Entry entry : visible) results.addView(card(entry), margins(-1, -2, 0, 8));
+        listCount.setText(visible.size() + " 筆");
         results.post(this::loadCardPreviews);
-        if (count == 0) {
+        if (visible.isEmpty()) {
             TextView message = text(entries.isEmpty() ? "你的剪輯會顯示在這裡。" : "這個篩選條件沒有結果。",
                     15, muted, false);
             message.setPadding(dp(16), dp(18), dp(16), dp(18));
             message.setBackground(panel(17));
             results.addView(message, new LinearLayout.LayoutParams(-1, -2));
+        }
+    }
+
+    private List<Vault.Entry> visibleClips() {
+        String query = search.trim().toLowerCase(Locale.ROOT);
+        List<Vault.Entry> visible = new ArrayList<>();
+        for (Vault.Entry entry : entries) {
+            if (!board.columnOf(entry.id()).equals(activeColumn) || !matchesFilter(entry)) continue;
+            if (!query.isEmpty() && (entry.sensitive()
+                    || (!entry.content().toLowerCase(Locale.ROOT).contains(query)
+                    && !entry.url().toLowerCase(Locale.ROOT).contains(query)
+                    && !entry.title().toLowerCase(Locale.ROOT).contains(query)
+                    && !entry.tag().toLowerCase(Locale.ROOT).contains(query)))) continue;
+            visible.add(entry);
+        }
+        board.sortEntries(visible, activeColumn);
+        return visible;
+    }
+
+    private void bindStatusTabs() {
+        if (board.index(activeColumn) < 0) activeColumn = board.first().id();
+        if (!shownColumns.equals(board.columns())) {
+            shownColumns = board.columns();
+            statusTabs.removeAllViews();
+            for (ClipBoard.Column status : shownColumns) {
+                Button chip = button(status.name(), surfaceSoft, ink, () -> {
+                    if (!canAct()) return;
+                    activeColumn = status.id();
+                    render();
+                });
+                chip.setSingleLine(true);
+                chip.setContentDescription("狀態欄 " + status.name());
+                LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-2, dp(48), 1);
+                layout.setMarginEnd(dp(3));
+                statusTabs.addView(chip, layout);
+            }
+        }
+        for (int index = 0; index < shownColumns.size(); index++) {
+            Button chip = (Button) statusTabs.getChildAt(index);
+            boolean chosen = shownColumns.get(index).id().equals(activeColumn);
+            chip.setSelected(chosen);
+            chip.setTextColor(chosen ? onAccent : ink);
+            chip.setBackground(buttonBackground(chosen ? accent : surfaceSoft, 13));
         }
     }
 
@@ -501,7 +607,19 @@ public final class MainActivity extends Activity {
     }
 
     private LinearLayout card(Vault.Entry entry) {
-        LinearLayout card = column();
+        SwipeClipCard card = new SwipeClipCard(this, () -> canAct() && !clipSelection.active(),
+                direction -> {
+                    ClipBoard.Column target = board.adjacent(board.columnOf(entry.id()), direction);
+                    return target == null ? "移到垃圾桶" : "移至 " + target.name();
+                }, (view, direction) -> swipeClip(entry, view, direction));
+        card.setTag(entry.id());
+        boolean selecting = clipSelection.active();
+        Runnable toggle = () -> {
+            if (!canAct()) return;
+            clipSelection.toggle(entry.id());
+            render();
+        };
+        if (selecting) card.setOnClickListener(view -> toggle.run());
         card.setBackground(panel(18));
         card.setPadding(dp(14), dp(12), dp(14), dp(8));
         String type = entry.sensitive() ? "" : entry.type();
@@ -528,6 +646,11 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams detailsLayout = new LinearLayout.LayoutParams(0, -2, 1);
         detailsLayout.setMarginStart(dp(10));
         heading.addView(details, detailsLayout);
+        if (selecting) {
+            boolean selected = clipSelection.contains(entry.id());
+            card.setSelected(selected);
+            heading.addView(text(selected ? "✓ 已選取" : "未選取", 13, accent, true));
+        }
         card.addView(heading);
 
         TextView content = text(entry.sensitive() ? "內容已隱藏" : entry.content(), 17,
@@ -537,26 +660,33 @@ public final class MainActivity extends Activity {
         content.setGravity(Gravity.CENTER_VERTICAL);
         content.setBackground(buttonBackground(Color.TRANSPARENT, 10));
         content.setFocusable(true);
-        content.setOnClickListener(view -> preview(entry));
+        content.setOnClickListener(view -> { if (selecting) toggle.run(); else preview(entry); });
+        content.setOnLongClickListener(view -> { toggle.run(); return true; });
         content.setMaxLines(3);
         content.setEllipsize(TextUtils.TruncateAt.END);
         card.addView(content, margins(-1, -2, 10, 9));
+        card.swipeThrough(content);
         Checklist.Style style = entry.format().listStyle();
         if (!entry.sensitive() && style != null) {
             card.removeView(content);
             var items = Checklist.items(entry.content());
-            card.addView(ListCards.preview(this, items, style, false, true, null,
-                    (changed, failure) -> changeList(entry, changed, style, failure)),
-                    margins(-1, -2, 8, 4));
-            card.addView(button("編輯清單", surfaceSoft, accent, () -> editList(entry)),
+            View list = ListCards.preview(this, items, style, false, !selecting, selecting ? null : toggle,
+                    (changed, failure) -> changeList(entry, changed, style, failure));
+            card.addView(list, margins(-1, -2, 8, 4));
+            card.swipeThrough(list);
+            if (!selecting) card.addView(button("編輯清單", surfaceSoft, accent, () -> editList(entry)),
                     margins(-2, -2, 0, 8));
         }
 
         if (!entry.sensitive() && entry.mime().startsWith("image/")) {
             ImageView thumbnail = cardImages.bind(entry);
-            thumbnail.setOnClickListener(view -> preview(entry));
+            thumbnail.setOnClickListener(view -> { if (selecting) toggle.run(); else preview(entry); });
+            thumbnail.setOnLongClickListener(view -> { toggle.run(); return true; });
             card.addView(thumbnail, margins(-1, dp(128), 0, 8));
+            card.swipeThrough(thumbnail);
         }
+
+        if (selecting) return card;
 
         android.widget.FrameLayout linkSlot = new android.widget.FrameLayout(this);
         linkSlot.setVisibility(View.GONE);
@@ -605,6 +735,172 @@ public final class MainActivity extends Activity {
         return card;
     }
 
+    private void swipeClip(Vault.Entry entry, SwipeClipCard card, int direction) {
+        String source = board.columnOf(entry.id());
+        ClipBoard.Column destination = board.adjacent(source, direction);
+        Set<String> ids = Collections.singleton(entry.id());
+        if (destination == null && entry.sensitive()) {
+            card.reset();
+            authorize(true, "驗證後移到垃圾桶", () -> trashClips(ids, true));
+            return;
+        }
+        card.exit(() -> {
+            if (!canAct()) {
+                card.reset();
+                return;
+            }
+            run(() -> {
+                if (destination == null) vault.trashClips(ids, false);
+                else vault.moveClip(entry.id(), source, destination.id());
+                return snapshot();
+            }, next -> {
+                updateSnapshot(next);
+                if (card.getParent() == results && !clipSelection.active()
+                        && results.getChildCount() == visibleClips().size() + 1) {
+                    results.removeView(card);
+                    cardImages.removeDetached();
+                    linkPreviews.removeDetached();
+                    if (results.getChildCount() == 0) render();
+                    else {
+                        listCount.setText(results.getChildCount() + " 筆");
+                        results.post(this::loadCardPreviews);
+                    }
+                } else render();
+                if (destination == null) showUndo(ids);
+            }, card::reset);
+        });
+    }
+
+    private void moveClip(Vault.Entry entry, ClipBoard.Column destination) {
+        String source = board.columnOf(entry.id());
+        mutate(() -> {
+            vault.moveClip(entry.id(), source, destination.id());
+            return null;
+        }, "已移至「" + destination.name() + "」");
+    }
+
+    private void pickClipColumn(Vault.Entry entry) {
+        List<ClipBoard.Column> destinations = new ArrayList<>();
+        for (ClipBoard.Column status : board.columns()) {
+            if (!status.id().equals(board.columnOf(entry.id()))) destinations.add(status);
+        }
+        show(new AlertDialog.Builder(this).setTitle("移至狀態欄")
+                .setItems(destinations.stream().map(ClipBoard.Column::name).toArray(String[]::new),
+                        (dialog, index) -> moveClip(entry, destinations.get(index)))
+                .setNegativeButton("取消", null), entry.sensitive());
+    }
+
+    private void deleteClips(Set<String> ids) {
+        if (ids.isEmpty()) return;
+        boolean secure = entries.stream().anyMatch(entry -> ids.contains(entry.id()) && entry.sensitive());
+        confirm("移到垃圾桶", "將 " + ids.size() + " 張剪輯移到垃圾桶？已插入拼報的內容會保留。",
+                "移到垃圾桶", () -> authorize(secure, "驗證後移到垃圾桶",
+                        () -> trashClips(ids, secure)), secure);
+    }
+
+    private void trashClips(Set<String> ids, boolean verified) {
+        run(() -> {
+            vault.trashClips(ids, verified);
+            return snapshot();
+        }, next -> {
+            clipSelection.exit();
+            applySnapshot(next);
+            showUndo(ids);
+        }, this::render);
+    }
+
+    private void showUndo(Set<String> ids) {
+        dismissUndo();
+        LinearLayout notice = row();
+        undoBar = notice;
+        notice.setBackground(panel(14));
+        TextView message = text("已將 " + ids.size() + " 張剪輯移到垃圾桶", 14, ink, false);
+        message.setPadding(dp(12), 0, 0, 0);
+        notice.addView(message, new LinearLayout.LayoutParams(0, -2, 1));
+        notice.addView(toolbarControl("復原", "復原移到垃圾桶", () -> {
+            if (!canAct()) return;
+            dismissUndo();
+            restoreClips(ids, () -> {});
+        }));
+        root.addView(notice, root.getChildCount() - 1, margins(-1, -2, 0, 0));
+        notice.postDelayed(() -> {
+            if (undoBar == notice) dismissUndo();
+        }, 5000);
+    }
+
+    private void dismissUndo() {
+        if (undoBar == null) return;
+        root.removeView(undoBar);
+        undoBar = null;
+    }
+
+    private void clipMenu() {
+        if (!canAct()) return;
+        show(new AlertDialog.Builder(this).setTitle("剪輯更多")
+                .setItems(new String[]{"垃圾桶", "隱私設定"}, (dialog, which) -> {
+                    if (which == 0) openTrash();
+                    else settings();
+                })
+                .setNegativeButton("關閉", null));
+    }
+
+    private void openTrash() {
+        dismissUndo();
+        runForeground(vault::trashed, this::showTrash);
+    }
+
+    private void showTrash(List<Vault.Trashed> items) {
+        LinearLayout body = dialogBody();
+        if (items.isEmpty()) body.addView(text("垃圾桶目前是空的。", 15, muted, false));
+        for (Vault.Trashed item : items) {
+            Vault.Entry entry = item.entry();
+            Set<String> ids = Collections.singleton(entry.id());
+            LinearLayout card = column();
+            card.setBackground(panel(14));
+            card.setPadding(dp(12), dp(8), dp(12), dp(4));
+            card.addView(text(entry.displayTitle(), 15, ink, true));
+            if (!entry.sensitive() && !entry.attachment() && !entry.content().isBlank()) {
+                TextView excerpt = text(entry.content(), 14, muted, false);
+                excerpt.setMaxLines(2);
+                excerpt.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                card.addView(excerpt);
+            }
+            LinearLayout actions = row();
+            boolean secure = entry.sensitive();
+            actions.addView(toolbarControl("還原", "還原剪輯", () -> authorize(secure, "驗證後還原私密剪輯",
+                    () -> restoreClips(ids, this::openTrash))));
+            actions.addView(toolbarControl("永久刪除", "永久刪除剪輯",
+                    () -> confirmPurge(ids, secure)));
+            card.addView(actions);
+            body.addView(card, margins(-1, -2, 0, 8));
+        }
+        AlertDialog.Builder trash = new AlertDialog.Builder(this).setTitle("垃圾桶")
+                .setView(dialogScroll(body)).setNegativeButton("關閉", null);
+        if (!items.isEmpty()) {
+            Set<String> ids = new java.util.LinkedHashSet<>();
+            for (Vault.Trashed item : items) ids.add(item.entry().id());
+            boolean secure = items.stream().anyMatch(item -> item.entry().sensitive());
+            trash.setNeutralButton("清空垃圾桶", (dialog, which) -> confirmPurge(ids, secure));
+        }
+        show(trash);
+    }
+
+    private void restoreClips(Set<String> ids, Runnable done) {
+        mutate(() -> {
+            vault.restoreClips(ids);
+            return null;
+        }, "已還原剪輯", done);
+    }
+
+    private void confirmPurge(Set<String> ids, boolean secure) {
+        confirm("永久刪除剪輯", "永久刪除這 " + ids.size() + " 張剪輯？刪除後無法還原。",
+                "永久刪除", () -> authorize(secure, "驗證後永久刪除私密剪輯",
+                        () -> mutate(() -> {
+                            vault.purgeClips(ids, secure);
+                            return null;
+                        }, "已永久刪除剪輯", this::openTrash)), secure);
+    }
+
     private Button pinAction(Vault.Entry entry) {
         boolean pinned = entry.pinned();
         Button action = actionButton("置頂", R.drawable.ic_pin,
@@ -624,12 +920,8 @@ public final class MainActivity extends Activity {
 
     private void refresh() {
         if (busy || locked) return;
-        run(() -> new Snapshot(vault.list(), vault.retentionDays()), snapshot -> {
-            loadFailed = false;
-            loaded = true;
-            entries = snapshot.entries();
-            retentionDays = snapshot.days();
-            render();
+        run(this::snapshot, snapshot -> {
+            applySnapshot(snapshot);
             resumePrivateAction();
             consumeImport();
         }, () -> {
@@ -639,7 +931,24 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private record Snapshot(List<Vault.Entry> entries, int days) {}
+    private record Snapshot(List<Vault.Entry> entries, int days, ClipBoard board) {}
+
+    private Snapshot snapshot() throws Exception {
+        return new Snapshot(vault.list(), vault.retentionDays(), vault.board());
+    }
+
+    private void applySnapshot(Snapshot snapshot) {
+        updateSnapshot(snapshot);
+        render();
+    }
+
+    private void updateSnapshot(Snapshot snapshot) {
+        entries = snapshot.entries();
+        retentionDays = snapshot.days();
+        board = snapshot.board();
+        loadFailed = false;
+        loaded = true;
+    }
     private record Capture(String text, Uri uri, String mime, boolean sensitive, boolean fromSelection,
                            boolean allowGeneralCopy, Article.Copied article) {
         Capture(String text, Uri uri, String mime, boolean sensitive) {
@@ -725,14 +1034,15 @@ public final class MainActivity extends Activity {
 
     private void addText() {
         if (!canAct()) return;
+        String column = activeColumn;
         String[] types = {"Markdown", "清單", "網址"};
         show(new AlertDialog.Builder(this).setTitle("新增卡片").setItems(types, (dialog, index) -> {
             switch (index) {
-                case 0 -> showTextEditor(null);
+                case 0 -> showTextEditor(null, column);
                 case 1 -> ListCards.edit(this, "", Checklist.Style.TASKS, false, (content, style) ->
-                        saveEditor(() -> { vault.addText(content, style.format, false, ""); return null; }, "已儲存"));
+                        saveEditor(() -> { vault.addText(content, style.format, false, "", column); return null; }, "已儲存"));
                 case 2 -> editCardUrl("", false, url -> saveEditor(
-                        () -> { vault.addText(url, TextFormat.URL, false, ""); return null; }, "已儲存"));
+                        () -> { vault.addText(url, TextFormat.URL, false, "", column); return null; }, "已儲存"));
             }
         }).setNegativeButton("取消", null));
     }
@@ -746,15 +1056,11 @@ public final class MainActivity extends Activity {
     private void changeList(Vault.Entry entry, String content, Checklist.Style style, Runnable failure) {
         run(() -> {
             vault.updateList(entry, content, style);
-            return new Snapshot(vault.list(), vault.retentionDays());
-        }, snapshot -> {
-            entries = snapshot.entries();
-            retentionDays = snapshot.days();
-            render();
-        }, failure);
+            return snapshot();
+        }, this::applySnapshot, failure);
     }
 
-    private void showTextEditor(Vault.Entry entry) {
+    private void showTextEditor(Vault.Entry entry, String column) {
         if (busy) return;
         String original = entry == null ? "" : entry.content();
         String primary = entry == null ? "" : entry.url();
@@ -786,8 +1092,8 @@ public final class MainActivity extends Activity {
                     ArticleClipboard article = verified != null && verified.article().body().equals(content)
                             ? verified : entry == null ? matchingArticle(content) : null;
                     saveEditor(() -> {
-                        if (article != null) vault.addCopiedArticle(article.article(), article.sensitive(), "");
-                        else if (entry == null) vault.addText(content, format, false, "");
+                        if (article != null) vault.saveCopiedArticle(article.article(), article.sensitive(), "", column, false);
+                        else if (entry == null) vault.addText(content, format, false, "", column);
                         else vault.updateText(entry.id(), content, format);
                         return null;
                     }, entry == null ? "已儲存" : "已更新內容");
@@ -807,6 +1113,7 @@ public final class MainActivity extends Activity {
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("image/*");
         try {
+            pendingFileColumn = activeColumn;
             startActivityForResult(picker, PICK_FILE);
         } catch (RuntimeException error) {
             toast("裝置上沒有可用的檔案選擇器。");
@@ -823,7 +1130,9 @@ public final class MainActivity extends Activity {
         if (pendingFile != null) {
             Uri uri = pendingFile;
             pendingFile = null;
-            if (isContent(uri)) offer(new Capture(null, uri, null, false));
+            String column = pendingFileColumn;
+            pendingFileColumn = null;
+            if (isContent(uri)) offer(new Capture(null, uri, null, false), column);
             else toast("無法存取選取的檔案。");
             return;
         }
@@ -861,6 +1170,10 @@ public final class MainActivity extends Activity {
     }
 
     private void offer(Capture capture) {
+        offer(capture, activeColumn);
+    }
+
+    private void offer(Capture capture, String column) {
         if (capture.text() != null && capture.text().length() > Vault.MAX_TEXT) {
             toast("文字超過 20,000 個字元。");
             return;
@@ -880,22 +1193,76 @@ public final class MainActivity extends Activity {
                     if (capture.fromSelection()) finish();
                 })
                 .setPositiveButton("儲存", (d, which) -> save(capture, mask.isChecked(),
-                        description.getText().toString())));
+                        description.getText().toString(), column)));
     }
 
-    private void save(Capture capture, boolean sensitive, String description) {
-        mutate(() -> {
-            if (capture.uri() != null) importAttachment(capture.uri(), capture.mime(), sensitive, description);
-            else if (capture.article() != null) vault.addCopiedArticle(capture.article(), sensitive, description);
-            else if (capture.allowGeneralCopy() && !sensitive) vault.addGeneralCopy(capture.text());
-            else vault.addText(capture.text(), sensitive, description);
-            return null;
-        }, "已儲存", () -> {
-            if (capture.fromSelection()) finish();
+    private void save(Capture capture, boolean sensitive, String description, String column) {
+        // A private match reveals that a hidden card exists. Only a verified copy may look for it.
+        boolean findDuplicate = !sensitive || capture.allowGeneralCopy();
+        String title = sensitive ? description : "";
+        run(() -> {
+            Vault.CaptureResult saved;
+            if (capture.uri() != null) {
+                saved = importAttachment(capture.uri(), capture.mime(), sensitive, title, column, findDuplicate);
+            } else if (capture.article() != null) {
+                saved = vault.saveCopiedArticle(capture.article(), sensitive, title, column, findDuplicate);
+            } else {
+                saved = vault.captureText(capture.text(), sensitive, title, column, findDuplicate);
+            }
+            return new Captured(saved, snapshot());
+        }, result -> {
+            updateSnapshot(result.snapshot());
+            if (result.saved().duplicate()) {
+                locateClip(result.saved().entry());
+                toast("已收錄，已帶你到原卡片。");
+            } else {
+                render();
+                toast("已儲存");
+                if (capture.fromSelection()) {
+                    finish();
+                    return;
+                }
+            }
+            consumeImport();
+        }, null);
+    }
+
+    private record Captured(Vault.CaptureResult saved, Snapshot snapshot) {}
+
+    private void locateClip(Vault.Entry entry) {
+        activeColumn = board.columnOf(entry.id());
+        clipSelection.exit();
+        if (!matchesFilter(entry)) filter = 0;
+        if (!search.isEmpty() && !visibleClips().contains(entry)) {
+            searchInput.setText("");
+        } else {
+            render();
+        }
+        View target = results.findViewWithTag(entry.id());
+        if (target == null) return;
+        ScrollView list = (ScrollView) results.getParent().getParent();
+        target.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View view, int left, int top, int right, int bottom,
+                                                 int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                target.removeOnLayoutChangeListener(this);
+                target.post(() -> revealDuplicate(list, target));
+            }
         });
     }
 
-    private void importAttachment(Uri uri, String hint, boolean sensitive, String description) throws Exception {
+    private void revealDuplicate(ScrollView list, View target) {
+        if (!target.isAttachedToWindow()) return;
+        android.graphics.Rect bounds = new android.graphics.Rect(0, 0, target.getWidth(), target.getHeight());
+        list.offsetDescendantRectToMyCoords(target, bounds);
+        list.smoothScrollTo(0, Math.max(0, bounds.top - dp(8)));
+        GradientDrawable highlight = panel(18);
+        highlight.setStroke(dp(2), accent);
+        target.setBackground(highlight);
+        target.postDelayed(() -> target.setBackground(panel(18)), 2200);
+    }
+
+    private Vault.CaptureResult importAttachment(Uri uri, String hint, boolean sensitive, String description,
+                                                 String column, boolean findDuplicate) throws Exception {
         if (!isContent(uri)) throw new Vault.Limit("無法讀取此附件。");
         String mime = getContentResolver().getType(uri);
         if (mime == null || mime.equals("application/octet-stream")) mime = hint;
@@ -916,7 +1283,7 @@ public final class MainActivity extends Activity {
             if (input == null) throw new IOException("Attachment unavailable");
             byte[] data = readAttachment(input);
             try {
-                vault.addAttachment(mime, name, data, sensitive, description);
+                return vault.saveAttachment(mime, name, data, sensitive, description, column, findDuplicate);
             } finally {
                 Arrays.fill(data, (byte) 0);
             }
@@ -966,7 +1333,7 @@ public final class MainActivity extends Activity {
         if (!entry.attachment()) {
             if (entry.format().listStyle() != null) editList(entry);
             else if (entry.format() == TextFormat.URL) editUrl(entry);
-            else showTextEditor(entry);
+            else showTextEditor(entry, activeColumn);
             return;
         }
         if (!entry.mime().equals("application/pdf")) {
@@ -1065,7 +1432,8 @@ public final class MainActivity extends Activity {
 
     private void entryOptions(Vault.Entry entry, android.widget.FrameLayout linkSlot) {
         if (busy) return;
-        ArrayList<String> options = new ArrayList<>(Arrays.asList("標題與標籤", "刪除"));
+        ArrayList<String> options = new ArrayList<>(Arrays.asList("標題與標籤", "移到垃圾桶"));
+        if (board.columns().size() > 1) options.add("移至狀態欄");
         if (entry.canEditUrl()) options.add("編輯網址");
         if (entry.sensitive() && !entry.attachment() && LinkPreviewCards.supports(entry.format())) {
             options.add("預覽內文連結");
@@ -1073,8 +1441,8 @@ public final class MainActivity extends Activity {
         show(new AlertDialog.Builder(this).setTitle("剪輯選項")
                 .setItems(options.toArray(new String[0]), (d, which) -> {
                     switch (options.get(which)) {
-                        case "刪除" -> confirm("刪除剪輯", "這筆剪輯將從歷史清單移除。", "刪除",
-                                () -> mutate(() -> { vault.delete(entry.id()); return null; }, "已刪除"));
+                        case "移到垃圾桶" -> deleteClips(Collections.singleton(entry.id()));
+                        case "移至狀態欄" -> pickClipColumn(entry);
                         case "編輯網址" -> authorize(entry, "編輯私密網址", this::editUrl);
                         case "預覽內文連結" -> authorize(entry, "預覽私密內文連結",
                                 current -> linkPreviews.revealPrivate(linkSlot, current));
@@ -1201,8 +1569,11 @@ public final class MainActivity extends Activity {
                                 preferences.edit().putBoolean("lock", false).apply();
                                 toast("已關閉離開時上鎖。");
                             });
-                    if (which == 2) confirm("刪除所有剪輯", "歷史清單中的文字與附件會移除，包含置頂項目。拼報內的副本會保留。", "全部刪除",
-                            () -> mutate(() -> { vault.clear(); return null; }, "已清除剪存的資料"));
+                    if (which == 2) {
+                        Set<String> ids = new java.util.LinkedHashSet<>();
+                        for (Vault.Entry entry : entries) ids.add(entry.id());
+                        deleteClips(ids);
+                    }
                 })
                 .setNegativeButton("關閉", null));
     }
@@ -1352,17 +1723,24 @@ public final class MainActivity extends Activity {
     private void mutate(Callable<Void> action, String success, Runnable afterSave) {
         run(() -> {
             action.call();
-            return new Snapshot(vault.list(), vault.retentionDays());
+            return snapshot();
         }, snapshot -> {
-            entries = snapshot.entries();
-            retentionDays = snapshot.days();
-            loaded = true;
-            render();
+            applySnapshot(snapshot);
             toast(success);
             afterSave.run();
             resumePrivateAction();
             consumeImport();
         }, null);
+    }
+
+    void saveColumnManagement(ClipBoard expected, ClipBoard updated, Runnable done, Runnable failure) {
+        run(() -> {
+            vault.applyColumnManagement(expected, updated);
+            return snapshot();
+        }, next -> {
+            applySnapshot(next);
+            done.run();
+        }, failure);
     }
 
     boolean canAct() {

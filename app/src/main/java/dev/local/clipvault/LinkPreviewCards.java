@@ -104,6 +104,12 @@ final class LinkPreviewCards {
         cards.clear();
     }
 
+    void removeDetached() {
+        if (playing != null && !playing.isAttachedToWindow()) stopPlaying();
+        if (privateCard != null && !privateCard.isAttachedToWindow()) hidePrivate();
+        cards.removeIf(card -> !card.isAttachedToWindow());
+    }
+
     void background() {
         stopPlaying();
         hidePrivate();

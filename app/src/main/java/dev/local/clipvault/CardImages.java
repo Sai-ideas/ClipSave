@@ -53,6 +53,10 @@ final class CardImages {
         unavailable.clear();
     }
 
+    void removeDetached() {
+        cards.removeIf(card -> !card.view().isAttachedToWindow());
+    }
+
     void loadVisible() {
         if (!activity.canAct()) return;
         Rect visible = new Rect();
