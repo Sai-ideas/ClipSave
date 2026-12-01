@@ -655,7 +655,7 @@ public final class MainActivity extends Activity {
 
         Checklist.Style style = entry.format().listStyle();
         if (!entry.sensitive() && style != null) {
-            View list = ListCards.preview(this, Checklist.items(entry.content()), style, false,
+            View list = ListCards.preview(this, Checklist.items(entry.content()), style, false, !selecting,
                     selecting ? null : () -> editList(entry), selecting ? toggle : null, toggle,
                     (changed, failure) -> changeList(entry, changed, style, failure));
             card.addView(list, margins(-1, -2, 8, 4));
@@ -780,7 +780,7 @@ public final class MainActivity extends Activity {
         for (ClipBoard.Column status : board.columns()) {
             if (!status.id().equals(board.columnOf(entry.id()))) destinations.add(status);
         }
-        show(new AlertDialog.Builder(this).setTitle("移至狀態欄")
+        show(new AlertDialog.Builder(this).setTitle("移至欄位")
                 .setItems(destinations.stream().map(ClipBoard.Column::name).toArray(String[]::new),
                         (dialog, index) -> moveClip(entry, destinations.get(index)))
                 .setNegativeButton("取消", null), entry.sensitive());
@@ -1429,7 +1429,7 @@ public final class MainActivity extends Activity {
     private void entryOptions(Vault.Entry entry, android.widget.FrameLayout linkSlot) {
         if (busy) return;
         ArrayList<String> options = new ArrayList<>(Arrays.asList("標題與標籤", "移到垃圾桶"));
-        if (board.columns().size() > 1) options.add("移至狀態欄");
+        if (board.columns().size() > 1) options.add("移至欄位");
         if (entry.canEditUrl()) options.add("編輯網址");
         if (entry.sensitive() && !entry.attachment() && LinkPreviewCards.supports(entry.format())) {
             options.add("預覽內文連結");
@@ -1438,7 +1438,7 @@ public final class MainActivity extends Activity {
                 .setItems(options.toArray(new String[0]), (d, which) -> {
                     switch (options.get(which)) {
                         case "移到垃圾桶" -> deleteClips(Collections.singleton(entry.id()));
-                        case "移至狀態欄" -> pickClipColumn(entry);
+                        case "移至欄位" -> pickClipColumn(entry);
                         case "編輯網址" -> authorize(entry, "編輯私密網址", this::editUrl);
                         case "預覽內文連結" -> authorize(entry, "預覽私密內文連結",
                                 current -> linkPreviews.revealPrivate(linkSlot, current));

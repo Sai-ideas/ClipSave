@@ -625,6 +625,11 @@ final class Vault {
     }
 
     synchronized Draft addDraftClips(String draftId, List<String> entryIds, boolean authenticated) throws Exception {
+        return addDraftClips(draftId, entryIds, authenticated, false);
+    }
+
+    synchronized Draft addDraftClips(String draftId, List<String> entryIds, boolean authenticated, boolean atStart)
+            throws Exception {
         Draft current = draft(draftId);
         if (entryIds.isEmpty()) return current;
         if (entryIds.size() > Draft.MAX_BLOCKS - current.blocks().size()) {
@@ -643,7 +648,7 @@ final class Vault {
         if (sensitive && !authenticated) {
             throw new Limit("請先驗證私密內容。");
         }
-        ArrayList<Draft.Block> blocks = new ArrayList<>(current.blocks());
+        ArrayList<Draft.Block> blocks = new ArrayList<>(sources.size());
         for (Entry source : sources) {
             if (source.attachment()) {
                 try {
@@ -654,7 +659,7 @@ final class Vault {
             }
             blocks.add(Draft.Block.fromClip(source));
         }
-        return updateDraft(current, current.withContent(current.title(), blocks));
+        return updateDraft(current, current.withInsertedBlocks(blocks, atStart));
     }
 
     record SourceChange(String content, TextFormat format, boolean requiresVerification) {}

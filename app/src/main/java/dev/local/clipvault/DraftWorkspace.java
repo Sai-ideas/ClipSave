@@ -2,6 +2,7 @@ package dev.local.clipvault;
 
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.BitmapFactory;
@@ -50,9 +51,11 @@ import java.util.function.Function;
 final class DraftWorkspace {
     static final int EXPORT_REQUEST = 14;
     private static final int BLOCK_SPACING = 10;
+    private static final String INSERT_AT_START = "insert_at_start";
 
     private final MainActivity activity;
     private final Vault vault;
+    private final SharedPreferences preferences;
     private final int ink, muted, accent, surfaceSoft, danger;
     private boolean active;
     private boolean reloadShelf;
@@ -73,6 +76,7 @@ final class DraftWorkspace {
     DraftWorkspace(MainActivity activity, Vault vault) {
         this.activity = activity;
         this.vault = vault;
+        preferences = activity.getSharedPreferences("pinbao", android.content.Context.MODE_PRIVATE);
         ink = activity.getColor(R.color.vault_text);
         muted = activity.getColor(R.color.vault_secondary_text);
         accent = activity.getColor(R.color.vault_accent);
@@ -341,16 +345,17 @@ final class DraftWorkspace {
         boolean sensitive = draft.sensitive() || selected.stream().anyMatch(Vault.Entry::sensitive);
         ArrayList<String> ids = new ArrayList<>(selected.size());
         for (Vault.Entry entry : selected) ids.add(entry.id());
+        boolean atStart = insertAtStart();
         activity.authorize(sensitive, "插入私密剪輯", () -> {
             if (fromClips) {
-                activity.runForeground(() -> vault.addDraftClips(draft.id(), ids, sensitive),
+                activity.runForeground(() -> vault.addDraftClips(draft.id(), ids, sensitive, atStart),
                         saved -> activity.toast("已加入拼報"));
                 return;
             }
             Map<String, Bitmap> cached = current != null && current.id().equals(draft.id())
                     ? cardImages : Collections.emptyMap();
             activity.runForeground(() -> {
-                Draft stored = vault.addDraftClips(draft.id(), ids, sensitive);
+                Draft stored = vault.addDraftClips(draft.id(), ids, sensitive, atStart);
                 return editorData(stored, loadImages(stored, cached, true));
             }, this::renderDraft);
         });
@@ -495,12 +500,30 @@ final class DraftWorkspace {
         String lock = draft.manualLock() ? "關閉手動保護" : "開啟手動保護";
         String status = draft.containsPrivateBlocks() ? "私密卡片會維持保護"
                 : draft.manualLock() ? "開啟拼報時需要驗證" : "目前可直接開啟";
+        String placement = insertAtStart() ? "最前面" : "最後面";
         activity.show(new AlertDialog.Builder(activity).setTitle("拼報設定 · " + status)
-                .setItems(new String[]{lock, "重新命名", "刪除拼報"}, (dialog, which) -> {
-                    if (which == 0) toggleManualLock(draft);
-                    else if (which == 1) editText("重新命名", "輸入拼報標題", draft.title(), Draft.MAX_TITLE,
-                            false, title -> update(draft, title, draft.blocks()));
-                    else requestDelete(draft);
+                .setItems(new String[]{lock, "重新命名", "插入／新增位置 · " + placement, "刪除拼報"},
+                        (dialog, which) -> {
+                            switch (which) {
+                                case 0 -> toggleManualLock(draft);
+                                case 1 -> editText("重新命名", "輸入拼報標題", draft.title(), Draft.MAX_TITLE,
+                                        false, title -> update(draft, title, draft.blocks()));
+                                case 2 -> chooseInsertionPosition();
+                                case 3 -> requestDelete(draft);
+                                default -> {}
+                            }
+                        }).setNegativeButton("取消", null));
+    }
+
+    private boolean insertAtStart() {
+        return preferences.getBoolean(INSERT_AT_START, false);
+    }
+
+    private void chooseInsertionPosition() {
+        activity.show(new AlertDialog.Builder(activity).setTitle("插入／新增位置")
+                .setSingleChoiceItems(new String[]{"最前面", "最後面"}, insertAtStart() ? 0 : 1, (dialog, which) -> {
+                    preferences.edit().putBoolean(INSERT_AT_START, which == 0).apply();
+                    dialog.dismiss();
                 }).setNegativeButton("取消", null));
     }
 
@@ -689,20 +712,27 @@ final class DraftWorkspace {
                 }
                 header.addView(activity.toolbarControl("選項", "卡片選項", () -> cardOptions(draft, index)));
             } else {
-                header.addView(activity.text(selected ? "✓ 已選取" : "未選取", 13, accent, true));
+                Button status = activity.toolbarControl(selected ? "✓ 已選取" : "未選取",
+                        selected ? "取消選取卡片" : "選取卡片", () -> toggleSelected(draft, block.id()));
+                status.setTextColor(accent);
+                status.setSelected(selected);
+                header.addView(status);
             }
             item.addView(header);
         }
 
         if (sourceDifferences.contains(block.id())) {
-            TextView hint = activity.text("與來源不同", 12, accent, true);
+            TextView hint = selecting ? activity.text("與來源不同", 12, accent, true)
+                    : activity.toolbarControl("與來源不同", "與來源不同", () -> showSourceOptions(draft, index));
+            hint.setTextSize(12);
+            hint.setTextColor(accent);
             Drawable icon = activity.getDrawable(R.drawable.ic_source_difference).mutate();
             int size = activity.dp(16);
             icon.setBounds(0, 0, size, size);
             icon.setTint(accent);
             hint.setCompoundDrawablesRelative(icon, null, null, null);
             hint.setCompoundDrawablePadding(activity.dp(4));
-            item.addView(hint, activity.margins(-1, -2, 0, 5));
+            item.addView(hint, activity.margins(-2, -2, 0, 5));
         }
 
         LinearLayout body = activity.column();
@@ -714,8 +744,8 @@ final class DraftWorkspace {
         if (selecting) body.setOnClickListener(view -> toggleSelected(draft, block.id()));
 
         View content = block.listStyle() == null ? previewBlock(draft, block, cardImages)
-                : ListCards.preview(activity, block.listItems(), block.listStyle(), block.expanded(),
-                        editing ? () -> editBlock(draft, index) : null, editing ? null : body::performClick,
+                : ListCards.preview(activity, block.listItems(), block.listStyle(), block.expanded(), editing,
+                        null, editing ? null : body::performClick,
                         () -> toggleSelected(draft, block.id()),
                         (value, failure) -> replaceBlock(draft, index, value, block.listStyle().format, failure));
         if (content instanceof TextView || content instanceof ImageView) {
@@ -778,29 +808,26 @@ final class DraftWorkspace {
 
     private void cardOptions(Draft draft, int index) {
         Draft.Block block = draft.blocks().get(index);
-        if (!block.image() && !block.sourceId().isEmpty()) {
-            activity.runForeground(() -> vault.draftSource(draft, index, false),
-                    source -> showCardOptions(draft, index, source));
-        } else {
-            showCardOptions(draft, index, null);
-        }
+        boolean editable = !block.image() && block.kind() != Draft.Block.Kind.DIVIDER;
+        String[] labels = editable ? new String[]{"編輯", "刪除"} : new String[]{"刪除"};
+        activity.show(new AlertDialog.Builder(activity).setTitle("卡片選項")
+                .setItems(labels, (dialog, which) -> {
+                    if (editable && which == 0) editBlock(draft, index);
+                    else removeBlock(draft, index);
+                }).setNegativeButton("取消", null));
     }
 
-    private void showCardOptions(Draft draft, int index, Vault.SourceChange source) {
-        Draft.Block block = draft.blocks().get(index);
-        boolean editable = !block.image() && block.kind() != Draft.Block.Kind.DIVIDER;
-        ArrayList<String> labels = new ArrayList<>();
-        if (editable) labels.add("編輯");
-        if (source != null) labels.add("從剪輯更新");
-        labels.add("刪除");
-        activity.show(new AlertDialog.Builder(activity).setTitle("卡片選項")
-                .setItems(labels.toArray(new String[0]), (dialog, which) -> {
-                    switch (labels.get(which)) {
-                        case "編輯" -> editBlock(draft, index);
-                        case "從剪輯更新" -> compareSource(draft, index, source.requiresVerification());
-                        default -> removeBlock(draft, index);
-                    }
-                }).setNegativeButton("取消", null));
+    private void showSourceOptions(Draft draft, int index) {
+        activity.runForeground(() -> vault.draftSource(draft, index, false), source -> {
+            if (source == null) {
+                activity.toast("來源剪輯目前無法更新。");
+                return;
+            }
+            activity.show(new AlertDialog.Builder(activity).setTitle("與來源不同")
+                    .setItems(new String[]{"從剪輯更新"}, (dialog, which) ->
+                            compareSource(draft, index, source.requiresVerification()))
+                    .setNegativeButton("取消", null));
+        });
     }
 
     private void compareSource(Draft draft, int index, boolean secure) {
@@ -910,11 +937,9 @@ final class DraftWorkspace {
     }
 
     private void addBlock(Draft draft, Draft.Block.Kind kind) {
-        BiConsumer<String, TextFormat> save = (text, format) -> {
-            ArrayList<Draft.Block> blocks = new ArrayList<>(draft.blocks());
-            blocks.add(Draft.Block.text(kind.mime, text, format));
-            update(draft, draft.title(), blocks);
-        };
+        boolean atStart = insertAtStart();
+        BiConsumer<String, TextFormat> save = (text, format) -> saveDraft(draft, draft.withInsertedBlocks(
+                List.of(Draft.Block.text(kind.mime, text, format)), atStart));
         switch (kind) {
             case CHECKLIST -> ListCards.edit(activity, "", Checklist.Style.TASKS, draft.sensitive(),
                     (text, style) -> save.accept(text, style.format));

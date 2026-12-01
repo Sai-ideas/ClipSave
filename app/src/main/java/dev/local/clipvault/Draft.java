@@ -39,6 +39,12 @@ record Draft(String id, String title, List<Block> blocks, long updatedAt,
         return changed(title, blocks, manualLock, groups);
     }
 
+    Draft withInsertedBlocks(List<Block> inserted, boolean atStart) {
+        List<Block> next = new ArrayList<>(blocks);
+        next.addAll(atStart ? 0 : next.size(), inserted);
+        return withContent(title, next);
+    }
+
     Draft withManualLock(boolean enabled) {
         return changed(title, blocks, enabled, groups);
     }

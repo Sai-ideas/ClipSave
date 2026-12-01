@@ -49,7 +49,7 @@ final class ListCards {
     }
 
     static LinearLayout preview(MainActivity activity, List<Checklist.Item> items, Checklist.Style style,
-                                boolean expanded, Runnable edit, Runnable tap, Runnable longPress,
+                                boolean expanded, boolean checkable, Runnable edit, Runnable tap, Runnable longPress,
                                 BiConsumer<String, Runnable> save) {
         LinearLayout list = activity.column();
         boolean tasks = style == Checklist.Style.TASKS;
@@ -80,7 +80,7 @@ final class ListCards {
                 CheckBox check = activity.checkbox("", item.checked());
                 check.setContentDescription(item.text());
                 check.setPadding(0, 0, 0, 0);
-                if (edit != null) {
+                if (checkable) {
                     check.setOnClickListener(view -> {
                         if (!activity.canAct()) {
                             check.setChecked(item.checked());
