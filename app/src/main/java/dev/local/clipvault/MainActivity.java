@@ -162,7 +162,7 @@ public final class MainActivity extends Activity {
         if (markdownPreview != null) markdownPreview.resumeMedia();
         if (!locked && !workspace.active()) refresh();
         workspace.resumeShelf();
-        if (root != null) root.post(linkPreviews::loadVisible);
+        if (root != null) root.post(workspace::loadVisiblePreviews);
         resumePrivateAction();
         workspace.resumeExport();
     }
@@ -1407,15 +1407,23 @@ public final class MainActivity extends Activity {
     }
 
     private Bitmap decodeImage(byte[] bytes, int limit) throws Vault.Limit {
+        return decodeImage(bytes, limit, limit, (long) limit * limit);
+    }
+
+    Bitmap decodeCardThumbnail(byte[] bytes, int width, int height) throws Vault.Limit {
+        return decodeImage(bytes, width, height, 1_250_000);
+    }
+
+    private Bitmap decodeImage(byte[] bytes, int width, int height, long maxPixels) throws Vault.Limit {
         try {
             return ImageDecoder.decodeBitmap(ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes)),
                     (decoder, info, source) -> {
                         android.util.Size size = info.getSize();
-                        int longest = Math.max(size.getWidth(), size.getHeight());
-                        if (longest > limit) {
-                            float ratio = (float) limit / longest;
-                            decoder.setTargetSize(Math.max(1, Math.round(size.getWidth() * ratio)),
-                                    Math.max(1, Math.round(size.getHeight() * ratio)));
+                        double ratio = Math.min((double) width / size.getWidth(), (double) height / size.getHeight());
+                        ratio = Math.min(ratio, Math.sqrt((double) maxPixels / size.getWidth() / size.getHeight()));
+                        if (ratio < 1) {
+                            decoder.setTargetSize(Math.max(1, (int) (size.getWidth() * ratio)),
+                                    Math.max(1, (int) (size.getHeight() * ratio)));
                         }
                         decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
                     });
@@ -1904,6 +1912,11 @@ public final class MainActivity extends Activity {
 
     EditText edit(String hint, int limit, boolean multiline) {
         EditText input = new EditText(this);
+        configureEdit(input, hint, limit, multiline);
+        return input;
+    }
+
+    void configureEdit(EditText input, String hint, int limit, boolean multiline) {
         input.setHint(hint);
         input.setTextColor(ink);
         input.setHintTextColor(muted);
@@ -1917,7 +1930,6 @@ public final class MainActivity extends Activity {
             input.setMaxLines(6);
             input.setGravity(Gravity.TOP);
         }
-        return input;
     }
 
     CheckBox checkbox(String label, boolean checked) {

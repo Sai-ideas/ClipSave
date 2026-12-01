@@ -15,7 +15,6 @@ import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.BaseAdapter;
@@ -65,17 +64,18 @@ final class DraftWorkspace {
     private LinearLayout editorBar;
     private final CardSelection selection = new CardSelection();
     private boolean reading;
-    private Map<String, Bitmap> cardImages = Collections.emptyMap();
+    private final CardImages draftImages;
     private Set<String> sourceDifferences = Collections.emptySet();
     private Position remembered;
-    private record Position(String draftId, int scrollY, boolean reading) {}
-    private record Opened(Draft draft, Map<String, Bitmap> images, Set<String> sourceDifferences) {}
+    private record Position(String draftId, int scrollY) {}
+    private record Opened(Draft draft, Set<String> sourceDifferences) {}
     private record Export(String id, long updatedAt, boolean sensitive, Uri location) {}
     private record DeleteTarget(Draft draft, List<Draft> shelf) {}
 
     DraftWorkspace(MainActivity activity, Vault vault) {
         this.activity = activity;
         this.vault = vault;
+        draftImages = new CardImages(activity);
         preferences = activity.getSharedPreferences("pinbao", android.content.Context.MODE_PRIVATE);
         ink = activity.getColor(R.color.vault_text);
         muted = activity.getColor(R.color.vault_secondary_text);
@@ -120,7 +120,7 @@ final class DraftWorkspace {
 
     void switchToClips() {
         remembered = current == null ? null : new Position(current.id(),
-                ((ScrollView) page.getParent()).getScrollY(), reading);
+                ((ScrollView) page.getParent()).getScrollY());
         activity.openClips();
     }
 
@@ -187,7 +187,7 @@ final class DraftWorkspace {
                 () -> activity.runForeground(() -> {
                     Draft stored = vault.draft(draft.id());
                     if (stored.sensitive() && !draft.sensitive()) throw new Vault.Limit("請重新開啟私密拼報。");
-                    return editorData(stored, loadImages(stored, Collections.emptyMap(), true));
+                    return editorData(stored);
                 }, opened -> renderDraft(opened, position)));
     }
 
@@ -352,17 +352,13 @@ final class DraftWorkspace {
                         saved -> activity.toast("已加入拼報"));
                 return;
             }
-            Map<String, Bitmap> cached = current != null && current.id().equals(draft.id())
-                    ? cardImages : Collections.emptyMap();
-            activity.runForeground(() -> {
-                Draft stored = vault.addDraftClips(draft.id(), ids, sensitive, atStart);
-                return editorData(stored, loadImages(stored, cached, true));
-            }, this::renderDraft);
+            activity.runForeground(() ->
+                    editorData(vault.addDraftClips(draft.id(), ids, sensitive, atStart)), this::renderDraft);
         });
     }
 
-    private Opened editorData(Draft draft, Map<String, Bitmap> images) throws Exception {
-        return new Opened(draft, images, vault.draftSourceDifferences(draft));
+    private Opened editorData(Draft draft) throws Exception {
+        return new Opened(draft, vault.draftSourceDifferences(draft));
     }
 
     private void renderDraft(Opened opened) {
@@ -370,31 +366,25 @@ final class DraftWorkspace {
     }
 
     private void renderDraft(Opened opened, Position position) {
-        renderDraft(opened.draft(), position, opened.images(), opened.sourceDifferences(), false);
+        renderDraft(opened.draft(), position, opened.sourceDifferences(), false);
     }
 
     private void renderDraft(Draft draft) {
-        renderDraft(draft, null, null, null, false);
+        renderDraft(draft, null, null, false);
     }
 
-    private void renderDraft(Draft draft, Position position, Map<String, Bitmap> images, Set<String> differences,
+    private void renderDraft(Draft draft, Position position, Set<String> differences,
                              boolean keepPreview) {
         boolean sameDraft = active && current != null && current.id().equals(draft.id()) && page != null;
         int offset = position != null ? position.scrollY()
                 : sameDraft ? ((ScrollView) page.getParent()).getScrollY() : 0;
-        if (!sameDraft) resetEditorMode();
-        if (position != null) reading = position.reading();
-        if (images != null) cardImages = images;
-        if (differences != null) sourceDifferences = differences;
-        if (!cardImages.isEmpty()) {
-            HashMap<String, Bitmap> retained = new HashMap<>();
-            for (Draft.Block block : draft.blocks()) {
-                if (block.image() && cardImages.containsKey(block.sourceId())) {
-                    retained.put(block.sourceId(), cardImages.get(block.sourceId()));
-                }
-            }
-            cardImages = retained;
+        if (!sameDraft) {
+            resetEditorMode();
+            reading = preferences.getBoolean(modeKey(draft), false);
+        } else {
+            draftImages.reset();
         }
+        if (differences != null) sourceDifferences = differences;
         active = true;
         reloadShelf = false;
         current = draft;
@@ -409,7 +399,7 @@ final class DraftWorkspace {
         }
         bindEditorToolbar(draft);
         ScrollView scroll = (ScrollView) page.getParent();
-        scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> activity.linkPreviews.loadVisible());
+        scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> loadVisiblePreviews());
         if (draft.blocks().isEmpty()) {
             add(activity.text("插入素材或寫一段文字開始。", 15, muted, false), 16);
         } else {
@@ -417,7 +407,7 @@ final class DraftWorkspace {
         }
         scroll.post(() -> {
             if (offset > 0) scroll.scrollTo(0, offset);
-            activity.linkPreviews.loadVisible();
+            loadVisiblePreviews();
         });
     }
 
@@ -533,14 +523,24 @@ final class DraftWorkspace {
         activity.authorize(true, label, () -> saveDraft(draft, draft.withManualLock(enable)));
     }
 
+    private static String modeKey(Draft draft) {
+        return "compact_" + draft.id();
+    }
+
     private void toggleReading(Draft draft) {
         reading = !reading;
+        preferences.edit().putBoolean(modeKey(draft), reading).apply();
         renderDraft(draft);
+    }
+
+    void loadVisiblePreviews() {
+        if (current != null) draftImages.loadVisible();
+        activity.linkPreviews.loadVisible();
     }
 
     private void resetEditorMode() {
         reading = false;
-        cardImages = Collections.emptyMap();
+        draftImages.clear();
         sourceDifferences = Collections.emptySet();
         selection.exit();
     }
@@ -597,11 +597,8 @@ final class DraftWorkspace {
             container.addView(header);
         } else if (selection.active()) {
             container.addView(groupSelection);
-        } else if (group.collapsed()) {
-            Button expand = activity.toolbarControl("▸ 展開串聯", "展開串聯 " + group.title(), toggleFold);
-            container.addView(expand);
         }
-        if (group.collapsed()) {
+        if (!reading && group.collapsed()) {
             if (selection.active()) {
                 container.addView(activity.text("已選 " + selected + "／" + group.members().size() + " 張", 13, accent, true));
             }
@@ -640,7 +637,7 @@ final class DraftWorkspace {
                 .anyMatch(block -> selected.contains(block.id()) && block.sensitive());
         activity.confirmCardDeletion(selected.size(), "所選卡片會從這份拼報移除，來源剪輯會保留。", () ->
                 activity.authorize(secure, "驗證後刪除私密卡片", () -> activity.runForeground(
-                        () -> editorData(vault.removeDraftBlocks(draft, selected, secure), null), stored -> {
+                        () -> editorData(vault.removeDraftBlocks(draft, selected, secure)), stored -> {
                             selection.exit();
                             if (current != null && current.id().equals(draft.id())) renderDraft(stored);
                             else if (active) openShelf();
@@ -655,7 +652,7 @@ final class DraftWorkspace {
     }
 
     private void saveSelectionChange(Draft original, Draft changed) {
-        activity.runForeground(() -> editorData(vault.updateDraft(original, changed), null), stored -> {
+        activity.runForeground(() -> editorData(vault.updateDraft(original, changed)), stored -> {
             selection.exit();
             renderDraft(stored);
         });
@@ -680,6 +677,7 @@ final class DraftWorkspace {
         Draft.Block block = draft.blocks().get(index);
         LinearLayout item = panel();
         boolean selecting = selection.active();
+        boolean expanded = reading || block.expanded();
         boolean editing = !reading && !selecting;
         boolean selected = selection.contains(block.id());
         item.setSelected(selected);
@@ -745,9 +743,9 @@ final class DraftWorkspace {
         });
         if (selecting) body.setOnClickListener(view -> toggleSelected(draft, block.id()));
 
-        View content = block.listStyle() == null ? previewBlock(draft, block, cardImages)
-                : ListCards.preview(activity, block.listItems(), block.listStyle(), block.expanded(), editing,
-                        null, editing ? null : body::performClick,
+        View content = block.listStyle() == null ? previewBlock(draft, block, expanded)
+                : ListCards.preview(activity, block.listItems(), block.listStyle(), expanded, editing,
+                        null, selecting ? body::performClick : null,
                         () -> toggleSelected(draft, block.id()),
                         (value, failure) -> replaceBlock(draft, index, value, block.listStyle().format, failure));
         if (content instanceof TextView || content instanceof ImageView) {
@@ -757,12 +755,10 @@ final class DraftWorkspace {
             });
             if (selecting) content.setOnClickListener(view -> toggleSelected(draft, block.id()));
         }
-        if (!block.expanded()) {
+        if (!expanded) {
             if (content instanceof TextView text) {
                 text.setMaxLines(3);
                 text.setEllipsize(TextUtils.TruncateAt.END);
-            } else if (content instanceof ImageView image) {
-                image.setMaxHeight(activity.dp(120));
             }
         }
         body.addView(content, activity.margins(-1, -2, 0, 0));
@@ -779,8 +775,8 @@ final class DraftWorkspace {
                 activity.linkPreviews.bind(slot, block.content(), block.format());
             }
         }
-        if (kind != Draft.Block.Kind.DIVIDER && !selecting) {
-            bindFoldAction(body, content, block, fold, toggleFold);
+        if (kind != Draft.Block.Kind.DIVIDER && editing) {
+            bindFoldAction(content, block, fold);
         }
         return item;
     }
@@ -849,7 +845,7 @@ final class DraftWorkspace {
                     activity.show(new AlertDialog.Builder(activity).setTitle("從剪輯更新").setView(scroll)
                             .setNegativeButton("取消", null)
                             .setPositiveButton("更新卡片", (dialog, which) -> activity.runForeground(
-                                    () -> editorData(vault.refreshDraftSource(draft, index, source, secure), null),
+                                    () -> editorData(vault.refreshDraftSource(draft, index, source, secure)),
                                     this::renderDraft)), secure);
                 }));
     }
@@ -862,42 +858,14 @@ final class DraftWorkspace {
         return card;
     }
 
-    private void bindFoldAction(LinearLayout body, View content, Draft.Block block, Button fold, Runnable action) {
-        if (fold != null) fold.setVisibility(View.INVISIBLE);
-        String label = block.expanded() ? "摺疊內文" : "展開內文";
-        Runnable refresh = () -> {
+    private void bindFoldAction(View content, Draft.Block block, Button fold) {
+        fold.setVisibility(View.INVISIBLE);
+        content.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (right - left == oldRight - oldLeft) return;
             boolean foldable = block.expanded() || content instanceof ImageView
                     || (block.listStyle() != null && block.listItems().size() > 3)
                     || exceedsLineLimit(content);
-            if (fold != null) {
-                fold.setVisibility(foldable ? View.VISIBLE : View.INVISIBLE);
-            } else {
-                View.OnClickListener click = foldable ? view -> {
-                    if (activity.canAct()) action.run();
-                } : null;
-                body.setOnClickListener(click);
-                body.setClickable(foldable);
-                body.setFocusable(foldable);
-                if (content instanceof TextView) {
-                    content.setOnClickListener(click);
-                    content.setClickable(foldable);
-                }
-                body.setAccessibilityDelegate(foldable ? new View.AccessibilityDelegate() {
-                    @Override public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
-                        super.onInitializeAccessibilityNodeInfo(host, info);
-                        info.addAction(new AccessibilityNodeInfo.AccessibilityAction(
-                                AccessibilityNodeInfo.ACTION_CLICK, label));
-                    }
-                } : null);
-            }
-        };
-        int[] measuredWidth = {-1};
-        content.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-            int width = right - left;
-            if (measuredWidth[0] != width) {
-                measuredWidth[0] = width;
-                refresh.run();
-            }
+            fold.setVisibility(foldable ? View.VISIBLE : View.INVISIBLE);
         });
     }
 
@@ -983,7 +951,7 @@ final class DraftWorkspace {
     private void replaceBlock(Draft draft, int index, String content, TextFormat format, Runnable failure) {
         ArrayList<Draft.Block> blocks = new ArrayList<>(draft.blocks());
         blocks.set(index, blocks.get(index).withText(content, format));
-        activity.runForeground(() -> editorData(vault.updateDraft(draft, draft.withContent(draft.title(), blocks)), null),
+        activity.runForeground(() -> editorData(vault.updateDraft(draft, draft.withContent(draft.title(), blocks))),
                 this::renderDraft, failure);
     }
 
@@ -1044,6 +1012,7 @@ final class DraftWorkspace {
                         vault.deleteDraft(stored);
                         return vault.drafts();
                     }, drafts -> {
+                        preferences.edit().remove(modeKey(stored)).apply();
                         renderShelf(drafts, "還沒有拼報。");
                         activity.toast("已刪除拼報。");
                     }, null), stored.sensitive());
@@ -1055,23 +1024,17 @@ final class DraftWorkspace {
     }
 
     private void saveDraft(Draft original, Draft changed) {
-        activity.runForeground(() -> editorData(vault.updateDraft(original, changed), null), this::renderDraft);
+        activity.runForeground(() -> editorData(vault.updateDraft(original, changed)), this::renderDraft);
     }
 
-    private Map<String, Bitmap> loadImages(Draft draft, Map<String, Bitmap> cached, boolean allowMissing)
-            throws Exception {
+    private Map<String, Bitmap> loadArticleThumbnails(Draft draft) throws Exception {
         Map<String, Bitmap> images = new HashMap<>();
         for (Draft.Block block : draft.blocks()) {
             if (!block.image() || images.containsKey(block.sourceId())) continue;
-            if (cached.containsKey(block.sourceId())) {
-                images.put(block.sourceId(), cached.get(block.sourceId()));
-                continue;
-            }
             byte[] bytes;
             try {
                 bytes = vault.draftImage(draft, block);
             } catch (IOException | GeneralSecurityException error) {
-                if (!allowMissing) throw error;
                 continue;
             }
             try {
@@ -1091,18 +1054,16 @@ final class DraftWorkspace {
         return images;
     }
 
-    private View previewBlock(Draft draft, Draft.Block block, Map<String, Bitmap> images) {
+    private View previewBlock(Draft draft, Draft.Block block, boolean expanded) {
         if (!block.image()) return textBlock(block);
-        Bitmap image = images.get(block.sourceId());
-        if (image == null) return activity.text("圖片無法顯示", 16, muted, false);
-        ImageView view = CardImages.view(activity, "拼報圖片", image);
+        ImageView view = draftImages.bind(draft, block, vault, expanded);
         if (!selection.active()) view.setOnClickListener(ignored ->
                 activity.openImageViewer(draft.sensitive(), () -> activity.decodeViewImage(vault.draftImage(draft, block))));
         return view;
     }
 
     private void preview(Draft draft) {
-        activity.runForeground(() -> new ArticlePreview(Article.preview(draft), articleImages(draft, cardImages)),
+        activity.runForeground(() -> new ArticlePreview(Article.preview(draft), articleImages(draft)),
                 article -> {
             MarkdownPreview preview = new MarkdownPreview(activity, activity::openLink,
                     (position, checked, complete) -> togglePreviewTask(draft.id(), article.text(),
@@ -1134,16 +1095,16 @@ final class DraftWorkspace {
             complete.accept(true);
             return;
         }
-        activity.run(() -> editorData(vault.updateDraft(draft, changed), null), saved -> {
+        activity.run(() -> editorData(vault.updateDraft(draft, changed)), saved -> {
             if (current == draft) {
-                renderDraft(saved.draft(), null, saved.images(), saved.sourceDifferences(), true);
+                renderDraft(saved.draft(), null, saved.sourceDifferences(), true);
             }
             complete.accept(true);
         }, () -> complete.accept(false));
     }
 
-    private Map<String, byte[]> articleImages(Draft draft, Map<String, Bitmap> cached) throws Exception {
-        Map<String, Bitmap> bitmaps = loadImages(draft, cached, true);
+    private Map<String, byte[]> articleImages(Draft draft) throws Exception {
+        Map<String, Bitmap> bitmaps = loadArticleThumbnails(draft);
         Map<String, String> names = Article.imageNames(draft);
         Map<String, byte[]> result = activity.previewImages(Article.inlineImages(draft));
         for (Map.Entry<String, Bitmap> image : bitmaps.entrySet()) {

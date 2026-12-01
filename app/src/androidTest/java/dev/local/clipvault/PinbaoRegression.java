@@ -104,7 +104,7 @@ public final class PinbaoRegression extends Instrumentation {
         boolean hadPlacement = preferences.contains("insert_at_start");
         preferences.edit().remove("insert_at_start").commit();
         ClipBoard original = vault.board();
-        ClipBoard configured = original.add("驗收欄位");
+        ClipBoard configured = original.add("驗收 " + marker.substring(0, 8));
         String first = configured.first().id();
         String second = configured.columns().get(configured.columns().size() - 1).id();
         vault.updateBoard(original, configured);
@@ -116,7 +116,13 @@ public final class PinbaoRegression extends Instrumentation {
 
         byte[] png = android.util.Base64.decode(
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD18AAAAASUVORK5CYII=", 0);
-        Vault.Entry image = vault.saveAttachment("image/png", "圖檔-" + marker + ".png", png, false, "", first, false).entry();
+        var portrait = android.graphics.Bitmap.createBitmap(600, 1200, android.graphics.Bitmap.Config.ARGB_8888);
+        portrait.eraseColor(Color.BLUE);
+        var portraitBytes = new java.io.ByteArrayOutputStream();
+        portrait.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, portraitBytes);
+        portrait.recycle();
+        Vault.Entry image = vault.saveAttachment("image/png", "圖檔-" + marker + ".png",
+                portraitBytes.toByteArray(), false, "", first, false).entry();
         Vault.Entry titled = vault.saveAttachment("image/png", "原始-" + marker + ".png", png, false, "", second, false).entry();
         Vault.Entry secret = vault.saveAttachment("image/png", "隱藏-" + marker + ".png", png, true, "", first, false).entry();
         String custom = "自訂圖片標題";
@@ -124,6 +130,7 @@ public final class PinbaoRegression extends Instrumentation {
 
         String title = "版面測試 " + String.join("", java.util.Collections.nCopies(6, "這是一個長標題"));
         Draft draft = vault.createDraft(title);
+        Draft other = vault.createDraft("另一份 " + marker);
         Draft.Block list = Draft.Block.text(Draft.Block.Kind.CHECKLIST.mime, checklist, TextFormat.LIST_TASKS);
         Draft.Block quote = Draft.Block.text(Draft.Block.Kind.QUOTE.mime, "保留的舊引用");
         Vault.Entry source = vault.addText("來源 " + marker, false, "");
@@ -167,11 +174,21 @@ public final class PinbaoRegression extends Instrumentation {
             onMain(() -> action(screen, "切換為精簡模式").performClick());
             await(() -> onMain(() -> action(screen, "切換為詳細模式").getWidth() > 0), "compact mode laid out");
             check(onMain(() -> editorHeader(screen, title).equals(originalHeader)), "compact mode keeps header and content bounds");
-            onMain(() -> named(root(screen), firstTask).performClick());
-            await(() -> onMain(() -> screen.canAct() && named(root(screen), fourthTask) != null && dialog(screen) == null),
-                    "in compact mode the item text expands the list");
+            check(onMain(() -> named(root(screen), fourthTask) != null), "compact mode expands the whole list");
+            check(!vault.draft(draft.id()).blocks().get(0).expanded(), "compact mode preserves the saved fold");
+            onMain(() -> action(screen, "返回拼報清單").performClick());
+            await(() -> onMain(() -> screen.canAct() && named(root(screen), other.title()) != null), "back to shelf");
+            onMain(() -> button((View) named(root(screen), other.title()).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> screen.canAct() && action(screen, "切換為精簡模式") != null),
+                    "another draft still defaults to detail");
+            onMain(() -> action(screen, "返回拼報清單").performClick());
+            await(() -> onMain(() -> screen.canAct() && named(root(screen), title) != null), "back from the other draft");
+            onMain(() -> button((View) named(root(screen), title).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> screen.canAct() && action(screen, "切換為詳細模式") != null
+                    && named(root(screen), fourthTask) != null), "reopened draft remembers compact mode");
             onMain(() -> action(screen, "切換為詳細模式").performClick());
             await(() -> onMain(() -> action(screen, "切換為精簡模式").getWidth() > 0), "details laid out");
+            check(onMain(() -> named(root(screen), fourthTask) == null), "returning to detail restores the folded list");
             onMain(() -> named(root(screen), firstTask).performClick());
             check(onMain(() -> dialog(screen) == null), "Pinbao item text does not open an editor");
             onMain(() -> described(root(screen), firstTask).performClick());
@@ -179,7 +196,9 @@ public final class PinbaoRegression extends Instrumentation {
                     "Pinbao checkbox toggles and updates progress");
             onMain(() -> action(screen, "卡片選項").performClick());
             onMain(() -> choose(dialog(screen).getListView(), "編輯"));
-            check(onMain(() -> dialog(screen) != null && editInput(screen) != null), "Pinbao options open list editor");
+            check(onMain(() -> editInput(screen) instanceof ChecklistInput input
+                    && input.getText().toString().equals(firstTask + "\n第二項\n第三項\n" + fourthTask)
+                    && input.items().get(3).checked()), "Pinbao edits plain labels and keeps existing checks");
             onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
             longPress(clipPoint(screen, firstTask));
             await(() -> onMain(() -> action(screen, "退出多選") != null && action(screen, "退出多選").getWidth() > 0),
@@ -247,14 +266,41 @@ public final class PinbaoRegression extends Instrumentation {
             saveNewBlock(screen, prepended);
             await(() -> onMain(() -> screen.canAct() && named(root(screen), prepended) != null), "new block prepended");
             check(vault.draft(draft.id()).blocks().get(0).content().equals(prepended), "new block follows preferred position");
+
+            scrollToPortrait(screen);
+            await(() -> onMain(() -> draftPortrait(screen).getDrawable() instanceof android.graphics.drawable.BitmapDrawable d
+                    && d.getBitmap().getHeight() == screen.dp(120)), "collapsed portrait decodes to 120dp at device density");
+            onMain(() -> action(screen, "切換為精簡模式").performClick());
+            scrollToPortrait(screen);
+            await(() -> onMain(() -> draftPortrait(screen).getDrawable() instanceof android.graphics.drawable.BitmapDrawable d
+                    && d.getBitmap().getHeight() > screen.dp(120)),
+                    "compact portrait decodes a larger bitmap for the expanded viewport");
+            check(!vault.draft(draft.id()).blocks().get(2).expanded(), "compact image expansion preserves the saved fold");
         } finally {
             runOnMainSync(screen::finish);
             vault.deleteDraft(vault.draft(draft.id()));
+            vault.deleteDraft(vault.draft(other.id()));
+            preferences.edit().remove("compact_" + draft.id()).apply();
             vault.deleteClips(Set.of(tasks.id(), image.id(), titled.id(), secret.id(), source.id()));
             if (hadPlacement) preferences.edit().putBoolean("insert_at_start", savedPlacement).commit();
             else preferences.edit().remove("insert_at_start").commit();
             vault.updateBoard(vault.board(), original);
         }
+    }
+
+    private static android.widget.ImageView draftPortrait(MainActivity screen) {
+        int[] remaining = {2};
+        return (android.widget.ImageView) find(root(screen), view ->
+                view instanceof android.widget.ImageView && "拼報圖片".equals(view.getContentDescription()) && --remaining[0] == 0);
+    }
+
+    private void scrollToPortrait(MainActivity screen) throws Exception {
+        await(() -> onMain(() -> draftPortrait(screen) != null && draftPortrait(screen).getHeight() > 0),
+                "portrait card laid out");
+        runOnMainSync(() -> {
+            var view = draftPortrait(screen);
+            view.requestRectangleOnScreen(new android.graphics.Rect(0, 0, view.getWidth(), screen.dp(64)), true);
+        });
     }
 
     private void saveNewBlock(MainActivity screen, String value) {
@@ -1202,13 +1248,33 @@ public final class PinbaoRegression extends Instrumentation {
             onMain(() -> action(screen, "新增文字").performClick());
             onMain(() -> choose(dialog(screen).getListView(), "清單"));
             runOnMainSync(() -> {
-                editInput(screen).setText(checked);
+                editInput(screen).setText(item + "\n第二項");
+                dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            });
+            await(() -> onMain(() -> screen.canAct() && described(root(screen), item) != null),
+                    "new task list renders on the clip card");
+            onMain(() -> described(root(screen), item).performClick());
+            await(() -> onMain(() -> screen.canAct() && named(root(screen), "已完成 1／2") != null),
+                    "first task checked");
+            created = vault.list().stream().filter(entry -> entry.content().equals(checked)).findFirst().orElseThrow();
+            onMain(() -> named(root(screen), item).performClick());
+            runOnMainSync(() -> {
+                ChecklistInput input = (ChecklistInput) editInput(screen);
+                check(input.getText().toString().equals(item + "\n第二項"), "gutter markers stay out of editable text");
+                input.getText().insert(0, "[x] 字面文字\n");
+                input.getText().insert(input.length(), "\n貼上第一行\n貼上第二行");
+                var pasted = input.items();
+                check(pasted.size() == 5 && pasted.get(0).text().equals("[x] 字面文字")
+                        && !pasted.get(0).checked() && pasted.get(1).checked()
+                        && !pasted.get(3).checked(), "paste preserves existing checks and literal markers");
+                input.getText().delete(input.getText().toString().indexOf("\n貼上第一行"), input.length());
+                input.getText().delete(0, "[x] 字面文字\n".length());
                 named(dialogRoot(screen), "有序").performClick();
                 dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
             });
             await(() -> onMain(() -> screen.canAct() && named(root(screen), "1. " + item) != null),
-                    "new ordered list renders on the clip card");
-            created = vault.list().stream().filter(entry -> entry.content().equals(checked)).findFirst().orElseThrow();
+                    "ordered style renders on the clip card");
+            created = vault.entry(created.id());
             check(created.format() == TextFormat.LIST_ORDERED, "clip style is stored beside canonical checked data");
             check(Vault.Entry.fromJson(created.toJson()).equals(created), "typed clip survives JSON round trip");
 
@@ -1581,11 +1647,8 @@ public final class PinbaoRegression extends Instrumentation {
                     "every main toolbar control keeps its position");
             await(() -> onMain(() -> action(activity, "分隔線").getHeight() > 0), "divider laid out");
             check(onMain(() -> action(activity, "分隔線").getHeight() <= activity.dp(2)), "divider is a thin line");
-            await(() -> onMain(() -> body(activity, longText).isClickable()), "compact body offers expand");
-            check(onMain(() -> ((TextView) named(root(activity), longText)).getMaxLines() == 3), "three line fold");
-            onMain(() -> body(activity, longText).performClick());
-            await(() -> onMain(() -> activity.canAct()
-                    && ((TextView) named(root(activity), longText)).getMaxLines() > 3), "full card");
+            check(onMain(() -> ((TextView) named(root(activity), longText)).getMaxLines() > 3),
+                    "compact mode shows the full card without a tap");
 
             ScrollView readingScroll = onMain(() -> (ScrollView) find(root(activity), v -> v instanceof ScrollView));
             runOnMainSync(() -> readingScroll.scrollTo(0, 150));
@@ -1663,12 +1726,15 @@ public final class PinbaoRegression extends Instrumentation {
             await(() -> storedOrder(vault, draft.id(), blocks.get(1), blocks.get(0)) && onMain(activity::canAct),
                     "move whole group past outside card");
             onMain(() -> action(activity, "切換為精簡模式").performClick());
-            await(() -> onMain(() -> action(activity, "展開串聯 驗收串聯") != null
-                    && action(activity, "串聯選項 驗收串聯") == null), "compact group open affordance");
-            onMain(() -> action(activity, "展開串聯 驗收串聯").performClick());
             await(() -> onMain(() -> activity.canAct() && named(root(activity), "排序項目 2") != null
-                    && named(root(activity), "驗收串聯") == null), "group unfolds with header hidden");
+                    && named(root(activity), "驗收串聯") == null
+                    && action(activity, "串聯選項 驗收串聯") == null), "compact mode expands a folded group");
             onMain(() -> action(activity, "切換為詳細模式").performClick());
+            await(() -> onMain(() -> action(activity, "展開串聯 驗收串聯") != null
+                    && named(root(activity), "排序項目 2") == null), "detail restores the folded group");
+            onMain(() -> action(activity, "展開串聯 驗收串聯").performClick());
+            await(() -> onMain(() -> activity.canAct() && named(root(activity), "排序項目 2") != null),
+                    "group is open for reorder");
 
             Point inner = onMain(() -> center(dragHandle(activity, 2)));
             Point before = onMain(() -> {

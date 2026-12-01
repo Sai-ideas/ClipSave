@@ -17,7 +17,12 @@ final class ListCards {
 
     static void edit(MainActivity activity, String content, Checklist.Style style, boolean sensitive,
                      BiConsumer<String, Checklist.Style> save) {
-        ContentEditor editor = new ContentEditor(activity, "每行輸入一個項目", content, Vault.MAX_TEXT, true);
+        List<Checklist.Item> original = Checklist.items(content);
+        ChecklistInput input = new ChecklistInput(activity, style);
+        ArrayList<String> labels = new ArrayList<>();
+        for (Checklist.Item item : original) labels.add(item.text());
+        ContentEditor editor = new ContentEditor(activity, input, TextUtils.join("\n", labels), true);
+        input.trackRows(original);
         RadioGroup styles = new RadioGroup(activity);
         styles.setOrientation(LinearLayout.HORIZONTAL);
         int[] ids = new int[Checklist.Style.values().length];
@@ -30,21 +35,22 @@ final class ListCards {
             styles.addView(button, new RadioGroup.LayoutParams(0, -2, 1));
         }
         styles.check(ids[style.ordinal()]);
+        styles.setOnCheckedChangeListener((group, id) -> {
+            for (Checklist.Style choice : Checklist.Style.values()) {
+                if (id == ids[choice.ordinal()]) input.setStyle(choice);
+            }
+        });
+        editor.trackChanges(() -> input.style() != style || !input.items().equals(original));
         editor.body.addView(styles, 0);
         editor.show("清單", true, () -> sensitive, value -> {
             String normalized;
             try {
-                normalized = Checklist.normalize(value);
+                normalized = Checklist.normalize(input.items());
             } catch (IllegalArgumentException error) {
                 editor.input.setError(error.getMessage());
                 return;
             }
-            for (Checklist.Style choice : Checklist.Style.values()) {
-                if (styles.getCheckedRadioButtonId() == ids[choice.ordinal()]) {
-                    save.accept(normalized, choice);
-                    return;
-                }
-            }
+            save.accept(normalized, input.style());
         });
     }
 

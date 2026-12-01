@@ -38,14 +38,19 @@ final class ContentEditor {
     private AlertDialog dialog;
     private boolean startReading;
     private boolean sensitive;
+    private BooleanSupplier extraChanges = () -> false;
     private Supplier<InlineImages> images = () -> new InlineImages(Collections.emptyMap(), false);
 
     ContentEditor(MainActivity activity, String hint, String original, int limit, boolean multiline) {
+        this(activity, activity.edit(hint, limit, multiline), original, multiline);
+    }
+
+    ContentEditor(MainActivity activity, EditText input, String original, boolean multiline) {
         this.activity = activity;
         this.original = original;
         body = activity.dialogBody();
         body.setFocusableInTouchMode(true);
-        input = activity.edit(hint, limit, multiline);
+        this.input = input;
         input.setText(original);
         if (multiline) {
             input.setMaxLines(Integer.MAX_VALUE);
@@ -55,6 +60,8 @@ final class ContentEditor {
         content.addView(input, new FrameLayout.LayoutParams(-1, multiline ? -1 : -2));
         body.addView(content, new LinearLayout.LayoutParams(-1, multiline ? 0 : -2, multiline ? 1 : 0));
     }
+
+    void trackChanges(BooleanSupplier extraChanges) { this.extraChanges = extraChanges; }
 
     void inlineImages(Map<String, Vault.ImageRef> images) {
         this.images = () -> new InlineImages(images, false);
@@ -187,7 +194,7 @@ final class ContentEditor {
     }
 
     private boolean dirty() {
-        return !original.contentEquals(input.getText());
+        return !original.contentEquals(input.getText()) || extraChanges.getAsBoolean();
     }
 
     private void closePreview() {
