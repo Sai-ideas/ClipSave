@@ -210,67 +210,78 @@ final class Vault {
         commit(next, days);
     }
 
+    record CaptureResult(Entry entry, boolean duplicate) {}
+
     synchronized Entry addText(String text, boolean sensitive, String description) throws Exception {
         return addText(text, TextFormat.PLAIN, sensitive, description);
     }
 
     synchronized Entry addText(String text, TextFormat format, boolean sensitive, String description) throws Exception {
-        String url = format != TextFormat.MARKDOWN_CARD && isWebLink(text) ? text.trim() : "";
-        return addText(url.isEmpty() ? text : url, url, format, sensitive, description);
+        return addText(text, format, sensitive, description, null);
     }
 
-    synchronized Entry addGeneralCopy(String text) throws Exception {
-        String url = isWebLink(text) ? text.trim() : "";
-        return storeText(url.isEmpty() ? text : url, url, TextFormat.PLAIN, false, "", true);
+    synchronized Entry addText(String text, TextFormat format, boolean sensitive, String description, String column)
+            throws Exception {
+        String url = format == TextFormat.URL || (format == TextFormat.PLAIN && isWebLink(text)) ? text.trim() : "";
+        return storeText(url.isEmpty() ? text : url, url, format, sensitive, description, column);
     }
 
     synchronized Entry addText(String text, String url, TextFormat format, boolean sensitive, String description)
             throws Exception {
-        return storeText(text, url, format, sensitive, description, false);
+        return storeText(text, url, format, sensitive, description, null);
     }
 
-    private Entry storeText(String text, String url, TextFormat format, boolean sensitive,
-                            String description, boolean separate) throws Exception {
+    private Entry storeText(String text, String url, TextFormat format, boolean sensitive, String description,
+                            String column) throws Exception {
         url = normalizeUrl(url);
         if (format == TextFormat.URL && (url.isEmpty() || !url.equals(text.trim()))) {
             throw new Limit("請輸入有效的 HTTP 或 HTTPS 網址。");
         }
-        text = clipBody(text, url);
-        String title = sensitive ? normalizeTitle(description) : "";
+        String content = clipBody(text, url);
         load();
         prune();
-        long now = System.currentTimeMillis();
-        ArrayList<Entry> next = new ArrayList<>(entries);
-        int match = -1;
-        for (int i = 0; !separate && i < next.size(); i++) {
-            Entry old = next.get(i);
-            if (trash.containsKey(old.id()) || old.attachment() || !old.content().equals(text) || !old.url().equals(url)
-                    || ((format.explicitCard() || old.format().explicitCard()) && old.format() != format)) continue;
-            if (match < 0) match = i;
-            if (old.sensitive() == sensitive) {
-                match = i;
-                break;
-            }
-        }
-        if (match >= 0) {
-            Entry old = next.get(match);
-            String keptTitle = old.sensitive() || !old.title().isEmpty() ? old.title() : title;
-            Entry updated = new Entry(old.id(), old.mime(), text, now, 0, old.pinned(),
-                    old.starred(), old.sensitive() || sensitive, old.tag(), keptTitle, url,
-                    format == TextFormat.MARKDOWN ? format : old.format(), old.images());
-            next.set(match, updated);
-            commit(next, retention);
-            return updated;
-        }
-        Entry entry = new Entry(UUID.randomUUID().toString(), "text/plain", text, now, 0,
-                false, false, sensitive, "", title, url, format);
-        insert(next, entry);
+        Entry entry = new Entry(UUID.randomUUID().toString(), "text/plain", content, System.currentTimeMillis(), 0,
+                false, false, sensitive, "", normalizeTitle(description), url, format);
+        insert(new ArrayList<>(entries), entry, column);
         return entry;
     }
 
-    synchronized void addCopiedArticle(Article.Copied article, boolean sensitive, String description) throws Exception {
+    synchronized CaptureResult captureText(String text, boolean sensitive, String description, String column,
+                                           boolean findDuplicate)
+            throws Exception {
+        String content = clipBody(text, "");
+        String url = isWebLink(content) ? content.trim() : "";
+        if (!url.isEmpty()) content = url;
+        load();
+        if (findDuplicate) {
+            for (Entry entry : entries) {
+                if (!captureCandidate(entry, sensitive) || entry.attachment() || !entry.images().isEmpty()) continue;
+                Checklist.Style style = entry.format().listStyle();
+                String copy = style == null ? entry.content() : Checklist.display(Checklist.items(entry.content()), style, true);
+                // The clipboard carries card content, even when the card also has a separate primary URL.
+                if (content.equals(copy)) return new CaptureResult(entry, true);
+            }
+        }
+        return new CaptureResult(storeText(content, url, TextFormat.PLAIN, sensitive, description, column), false);
+    }
+
+    private boolean captureCandidate(Entry entry, boolean sensitive) {
+        return entry.sensitive() == sensitive && !trash.containsKey(entry.id()) && !expired(entry, retention);
+    }
+
+    synchronized CaptureResult saveCopiedArticle(Article.Copied article, boolean sensitive, String description,
+                                                 String column, boolean capture) throws Exception {
         String content = clipBody(article.body(), "");
         load();
+        if (capture) {
+            for (Entry entry : entries) {
+                if (captureCandidate(entry, sensitive) && !entry.attachment() && entry.content().equals(content)
+                        && (article.images().isEmpty() || entry.format() == TextFormat.MARKDOWN_CARD)
+                        && sameImages(entry.images(), article.images())) {
+                    return new CaptureResult(entry, true);
+                }
+            }
+        }
         prune();
         Map<String, Integer> stored = storedAttachments(entries, drafts);
         for (ImageRef image : article.images().values()) {
@@ -280,7 +291,30 @@ final class Vault {
         }
         Entry entry = new Entry(UUID.randomUUID().toString(), "text/plain", content, System.currentTimeMillis(), 0,
                 false, false, sensitive, "", normalizeTitle(description), "", TextFormat.MARKDOWN_CARD, article.images());
-        insert(new ArrayList<>(entries), entry);
+        insert(new ArrayList<>(entries), entry, column);
+        return new CaptureResult(entry, false);
+    }
+
+    private boolean sameImages(Map<String, ImageRef> stored, Map<String, ImageRef> incoming) throws Exception {
+        if (!stored.keySet().equals(incoming.keySet())) return false;
+        for (var item : stored.entrySet()) {
+            ImageRef old = item.getValue();
+            ImageRef copy = incoming.get(item.getKey());
+            if (old.bytes() != copy.bytes() || !file(old.id()).exists()) return false;
+            if (old.equals(copy)) continue;
+            byte[] left = inlineImage(old);
+            try {
+                byte[] right = inlineImage(copy);
+                try {
+                    if (!Arrays.equals(left, right)) return false;
+                } finally {
+                    Arrays.fill(right, (byte) 0);
+                }
+            } finally {
+                Arrays.fill(left, (byte) 0);
+            }
+        }
+        return true;
     }
 
     synchronized byte[] inlineImage(ImageRef image) throws Exception {
@@ -351,10 +385,27 @@ final class Vault {
 
     synchronized Entry addAttachment(String mime, String name, byte[] data, boolean sensitive, String description)
             throws Exception {
+        return saveAttachment(mime, name, data, sensitive, description, null, false).entry();
+    }
+
+    synchronized CaptureResult saveAttachment(String mime, String name, byte[] data, boolean sensitive,
+                                             String description, String column, boolean capture) throws Exception {
         if (!supportsAttachment(mime) || data.length == 0 || data.length > MAX_ATTACHMENT) {
             throw new Limit("請選擇 16 MiB 以內的圖片。");
         }
         load();
+        if (capture) {
+            for (Entry existing : entries) {
+                if (!captureCandidate(existing, sensitive) || !existing.attachment()
+                        || existing.bytes() != data.length || !file(existing.id()).exists()) continue;
+                byte[] stored = attachmentData(existing.id());
+                try {
+                    if (Arrays.equals(stored, data)) return new CaptureResult(existing, true);
+                } finally {
+                    Arrays.fill(stored, (byte) 0);
+                }
+            }
+        }
         prune();
         ArrayList<Entry> next = new ArrayList<>(entries);
         long used = storedAttachments(next, drafts).values().stream().mapToLong(Integer::longValue).sum();
@@ -364,12 +415,12 @@ final class Vault {
         File encrypted = file(entry.id());
         write(new AtomicFile(encrypted), encrypt(data, entry.id()));
         try {
-            insert(next, entry);
+            insert(next, entry, column);
         } catch (Exception error) {
             new AtomicFile(encrypted).delete();
             throw error;
         }
-        return entry;
+        return new CaptureResult(entry, false);
     }
 
     synchronized void updateDetails(String id, String tag, String title) throws Exception {
@@ -457,7 +508,7 @@ final class Vault {
         for (String id : ids) {
             Entry current = trashedEntry(id);
             TrashMark mark = remaining.remove(id);
-            String destination = board.index(mark.column()) >= 0 ? mark.column() : board.defaultColumn().id();
+            String destination = board.index(mark.column()) >= 0 ? mark.column() : board.first().id();
             returned = returned.move(id, destination);
             restored.set(restored.indexOf(current), current.restored(now));
         }
@@ -484,6 +535,12 @@ final class Vault {
         load();
         if (!board.equals(expected)) throw new Limit("狀態欄已有變更，請重新開啟。");
         commit(unexpired(retention), retention, drafts, changed);
+    }
+
+    synchronized void applyColumnManagement(ClipBoard expected, ClipBoard staged) throws Exception {
+        load();
+        if (!board.equals(expected)) throw new Limit("狀態欄已有變更，請重新開啟。");
+        commit(unexpired(retention), retention, drafts, board.applyManagement(staged));
     }
 
     synchronized void moveClip(String clipId, String from, String to) throws Exception {
@@ -668,10 +725,11 @@ final class Vault {
         return mime != null && mime.matches("image/[a-z0-9.+_-]+");
     }
 
-    private void insert(ArrayList<Entry> next, Entry entry) throws Exception {
+    private void insert(ArrayList<Entry> next, Entry entry, String column) throws Exception {
         if (next.size() - trash.size() >= MAX_ENTRIES) throw new Limit("剪輯已達 200 筆，請先移除幾筆。");
         next.add(entry);
-        commit(next, retention);
+        String destination = board.index(column) >= 0 ? column : board.first().id();
+        commit(next, retention, drafts, board.move(entry.id(), destination));
     }
 
     private void load() throws Exception {

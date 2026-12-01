@@ -125,7 +125,8 @@ public final class PinbaoRegression extends Instrumentation {
             onMain(() -> action(ui, "管理狀態欄").performClick());
             addColumn(ui, "進行中");
             addColumn(ui, "完成");
-            onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+            await(() -> onMain(() -> ui.canAct() && dialog(ui) == null), "new columns confirmed together");
             ClipBoard board = vault.board();
             String middle = board.columns().get(1).id();
             String last = board.columns().get(2).id();
@@ -136,6 +137,7 @@ public final class PinbaoRegression extends Instrumentation {
                 throw new AssertionError("a sixth column was accepted");
             } catch (Vault.Limit expected) {}
             columnOrderEditor(ui, vault, board);
+            captureAndLocate(ui, vault, vault.entry(a.id()), board, marker);
             swipeClip(ui, a.content(), 1);
             await(() -> inColumn(vault, a.id(), middle) && onMain(ui::canAct), "right swipe moves to the adjacent column");
             var constructor = Vault.class.getDeclaredConstructor(android.content.Context.class);
@@ -176,10 +178,11 @@ public final class PinbaoRegression extends Instrumentation {
             onMain(() -> action(ui, "管理狀態欄").performClick());
             onMain(() -> described(dialogRoot(ui), "欄位選項 進行中").performClick());
             onMain(() -> choose(dialogField(ui, "overlay").getListView(), "移除欄位"));
-            onMain(() -> choose(dialog(ui).getListView(), "完成"));
+            onMain(() -> choose(dialogField(ui, "overlay").getListView(), "完成"));
+            check(inColumn(vault, outside.id(), middle), "staged removal does not move clips before confirmation");
             onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
-            await(() -> inColumn(vault, outside.id(), last) && onMain(ui::canAct), "removing the column moves its cards");
-            onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            await(() -> inColumn(vault, outside.id(), last) && onMain(() -> ui.canAct() && dialog(ui) == null),
+                    "confirming column removal moves its cards");
             onMain(() -> action(ui, "狀態欄 完成").performClick());
             swipeClip(ui, outside.content(), 1);
             await(() -> inTrash(vault, outside.id()) && onMain(ui::canAct), "rightmost boundary sends to trash");
@@ -199,7 +202,13 @@ public final class PinbaoRegression extends Instrumentation {
             await(() -> onMain(() -> ui.canAct() && named(root(ui), draft.title()) != null), "management draft shelf");
             onMain(() -> button((View) named(root(ui), draft.title()).getParent(), "開啟").performClick());
             await(() -> onMain(() -> ui.canAct() && named(root(ui), keep.content()) != null), "management draft opened");
-            longPress(clipPoint(ui, keep.content()));
+            check(onMain(() -> action(ui, "管理串聯，未選，選取整組") == null),
+                    "the group cannot start selection mode");
+            Point text = clipPoint(ui, keep.content());
+            longPress(onMain(() -> {
+                View value = named(root(ui), keep.content());
+                return new Point(text.x() - value.getWidth() / 2f + ui.dp(5), text.y());
+            }));
             await(() -> onMain(() -> action(ui, "全選目前結果") != null), "Pinbao shares the selection tools");
             onMain(() -> action(ui, "管理串聯，部分選取，選取整組").performClick());
             check(onMain(() -> named(root(ui), "已選 2 張") != null), "group selection includes all members");
@@ -242,21 +251,139 @@ public final class PinbaoRegression extends Instrumentation {
         check(vault.board().equals(original), "Cancel discards the local order");
 
         onMain(() -> action(ui, "管理狀態欄").performClick());
-        onMain(() -> described(dialogRoot(ui), "欄位選項 進行中").performClick());
-        onMain(() -> choose(dialogField(ui, "overlay").getListView(), "上移"));
-        check(vault.board().equals(original), "accessible up action also stages the order");
+        dragColumn(ui, first, "進行中");
+        chooseColumnOption(ui, "進行中", "重新命名");
+        editColumnName(ui, "複習中");
+        chooseColumnOption(ui, "複習中", "卡片排序");
+        onMain(() -> choose(dialogField(ui, "overlay").getListView(), "移入時間・舊到新"));
+        check(vault.board().equals(original), "rename and sorting also stay staged after reordering");
         onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
-        ClipBoard moved = original.reorderTo(1, 0);
+        ClipBoard renamed = original.rename(original.columns().get(1), "複習中").reorderTo(0, 1);
+        ClipBoard moved = renamed.sortBy(renamed.first(), ClipBoard.Sort.ARRIVAL_OLD);
         await(() -> onMain(() -> ui.canAct() && dialog(ui) == null), "confirm closes the editor after saving");
-        check(vault.board().equals(moved), "Confirm saves the order along with existing card assignments and settings");
-        check(onMain(() -> center(action(ui, "狀態欄 進行中")).x() < center(action(ui, "狀態欄 " + first)).x()),
+        check(vault.board().columns().equals(moved.columns())
+                        && vault.board().assignments().equals(original.assignments()),
+                "Confirm saves the full column edit without changing card assignments");
+        check(onMain(() -> center(action(ui, "狀態欄 複習中")).x() < center(action(ui, "狀態欄 " + first)).x()),
                 "confirm updates the main tab order");
         onMain(() -> action(ui, "管理狀態欄").performClick());
-        onMain(() -> described(dialogRoot(ui), "欄位選項 " + first).performClick());
-        onMain(() -> choose(dialogField(ui, "overlay").getListView(), "上移"));
+        dragColumn(ui, "複習中", first);
+        chooseColumnOption(ui, "複習中", "重新命名");
+        editColumnName(ui, "進行中");
+        chooseColumnOption(ui, "進行中", "卡片排序");
+        onMain(() -> choose(dialogField(ui, "overlay").getListView(), "建立時間・新到舊"));
         onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
         await(() -> onMain(() -> ui.canAct() && dialog(ui) == null), "restore fixture order");
         check(vault.board().equals(original), "reopening starts from the most recently saved order");
+    }
+
+    private void chooseColumnOption(MainActivity ui, String column, String option) {
+        onMain(() -> described(dialogRoot(ui), "欄位選項 " + column).performClick());
+        onMain(() -> choose(dialogField(ui, "overlay").getListView(), option));
+    }
+
+    private void editColumnName(MainActivity ui, String name) {
+        runOnMainSync(() -> {
+            AlertDialog field = dialogField(ui, "overlay");
+            ((EditText) find(field.getWindow().getDecorView(), v -> v instanceof EditText)).setText(name);
+            field.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        });
+    }
+
+    private void captureAndLocate(MainActivity ui, Vault vault, Vault.Entry source, ClipBoard board, String marker)
+            throws Exception {
+        var clipboard = ui.getSystemService(android.content.ClipboardManager.class);
+        List<String> created = new ArrayList<>();
+        try {
+            clipPoint(ui, source.content());
+            onMain(() -> clipAction(ui, source.content(), "複製").performClick());
+            onMain(() -> action(ui, "狀態欄 進行中").performClick());
+            runOnMainSync(() -> ((EditText) find(root(ui), view -> view instanceof EditText)).setText("hide target"));
+            for (int attempt = 0; attempt < 2; attempt++) {
+                captureFromClipboard(ui);
+                await(() -> onMain(() -> {
+                    View card = root(ui).findViewWithTag(source.id());
+                    return ui.canAct() && card != null && card.getGlobalVisibleRect(new android.graphics.Rect());
+                }), "duplicate capture reveals the original card, even across columns and searches");
+                check(vault.entry(source.id()).equals(source)
+                                && vault.list().stream().filter(e -> e.content().equals(source.content())).count() == 1,
+                        "duplicate capture preserves existing content and timestamps");
+            }
+
+            onMain(() -> action(ui, "狀態欄 進行中").performClick());
+            String body = "New capture " + marker;
+            runOnMainSync(() -> clipboard.setPrimaryClip(android.content.ClipData.newPlainText("fixture", body)));
+            captureFromClipboard(ui);
+            await(() -> onMain(() -> ui.canAct() && named(root(ui), body) != null), "new capture stays in the current column");
+            Vault.Entry fresh = vault.list().stream().filter(e -> e.content().equals(body)).findFirst().get();
+            created.add(fresh.id());
+            check(inColumn(vault, fresh.id(), board.columns().get(1).id()), "new clipboard save is stored in current column");
+            onMain(() -> action(ui, "新增文字").performClick());
+            onMain(() -> choose(dialog(ui).getListView(), "Markdown"));
+            String manual = "Manual entry " + marker;
+            runOnMainSync(() -> {
+                editInput(ui).setText(manual);
+                dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            });
+            await(() -> onMain(() -> ui.canAct() && dialog(ui) == null && named(root(ui), manual) != null),
+                    "manual creation stays in the current column");
+            Vault.Entry written = vault.list().stream().filter(e -> e.content().equals(manual)).findFirst().get();
+            created.add(written.id());
+            check(inColumn(vault, written.id(), board.columns().get(1).id()), "manual card is stored in current column");
+            captureVariants(vault, board, marker, created);
+        } finally {
+            vault.deleteClips(Set.copyOf(created));
+            onMain(() -> { ui.openClips(); return null; });
+            await(() -> onMain(ui::canAct), "capture fixtures cleaned");
+            onMain(() -> action(ui, "狀態欄 " + board.first().name()).performClick());
+        }
+    }
+
+    private void captureVariants(Vault vault, ClipBoard board, String marker, List<String> created) throws Exception {
+        String first = board.first().id();
+        String next = board.columns().get(1).id();
+        String url = "https://example.org/" + marker;
+        Vault.Entry link = vault.addText(url, TextFormat.URL, false, "", next);
+        created.add(link.id());
+        Vault.CaptureResult duplicate = vault.captureText(url, false, "", first, true);
+        check(duplicate.duplicate() && duplicate.entry().equals(link), "captured URL locates explicitly created URL");
+
+        Vault.Entry privateCard = vault.addText(marker, TextFormat.PLAIN, true, "private", first);
+        created.add(privateCard.id());
+        Vault.CaptureResult publicCopy = vault.captureText(marker, false, "", next, true);
+        created.add(publicCopy.entry().id());
+        check(!publicCopy.duplicate() && !publicCopy.entry().sensitive() && vault.entry(privateCard.id()).equals(privateCard),
+                "public capture does not disclose or change matching private cards");
+
+        Vault.CaptureResult unverified = vault.captureText(marker, true, "", next, false);
+        created.add(unverified.entry().id());
+        check(!unverified.duplicate() && inColumn(vault, unverified.entry().id(), next),
+                "an unverified private capture cannot infer another private card from duplicate feedback");
+
+        byte[] png = android.util.Base64.decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD18AAAAASUVORK5CYII=", 0);
+        Vault.CaptureResult image = vault.saveAttachment("image/png", marker + ".png", png, false, "", next, true);
+        created.add(image.entry().id());
+        check(!image.duplicate() && inColumn(vault, image.entry().id(), next), "an imported image uses the chosen column");
+        Vault.CaptureResult samePhoto = vault.saveAttachment("image/png", "different.png", png, false, "", first, true);
+        check(samePhoto.duplicate() && samePhoto.entry().equals(image.entry()), "image dedup compares bytes, not filename");
+
+        String path = "images/01.png";
+        var ref = new Vault.ImageRef(image.entry().id(), png.length);
+        var article = new Article.Copied("![測試](" + path + ")", java.util.Map.of(path, ref));
+        Vault.CaptureResult articleClip = vault.saveCopiedArticle(article, false, "", next, true);
+        created.add(articleClip.entry().id());
+        check(!articleClip.duplicate() && inColumn(vault, articleClip.entry().id(), next), "article uses the chosen column");
+        Vault.CaptureResult sameArticle = vault.saveCopiedArticle(article, false, "", first, true);
+        check(sameArticle.duplicate() && sameArticle.entry().equals(articleClip.entry()),
+                "the same article and embedded attachment locate the existing card");
+    }
+
+    private void captureFromClipboard(MainActivity ui) {
+        await(() -> onMain(ui::hasWindowFocus), "screen can read clipboard");
+        onMain(() -> action(ui, "儲存目前剪貼簿").performClick());
+        await(() -> onMain(() -> dialog(ui) != null), "capture prompt appears");
+        onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
     }
 
     private static View columnHandle(MainActivity ui, String name) {
@@ -280,15 +407,15 @@ public final class PinbaoRegression extends Instrumentation {
         ClipBoard.Column review = configured.columns().get(1);
         configured = configured.withDefault(review).sortBy(review, ClipBoard.Sort.ARRIVAL_OLD);
         vault.updateBoard(original, configured);
-        Vault.Entry first = vault.addText(marker + " public", false, "");
+        Vault.Entry first = vault.addText(marker + " public", TextFormat.PLAIN, false, "", review.id());
         SystemClock.sleep(4);
-        Vault.Entry secure = vault.addText(marker + " private", true, "私密標題");
+        Vault.Entry secure = vault.addText(marker + " private", TextFormat.PLAIN, true, "私密標題", review.id());
         Set<String> both = Set.of(first.id(), secure.id());
         Draft draft = vault.createDraft("私密管理 " + marker);
         try {
             ClipBoard board = vault.board();
             check(board.columnOf(first.id()).equals(review.id()) && board.columnOf(secure.id()).equals(review.id()),
-                    "new clips use the configured default column");
+                    "new clips use the specified column");
             String inbox = original.first().id();
             long created = board.times().get(first.id()).created();
             vault.moveClip(first.id(), review.id(), inbox);
@@ -462,15 +589,11 @@ public final class PinbaoRegression extends Instrumentation {
     }
 
     private void addColumn(MainActivity ui, String name) {
-        await(() -> onMain(() -> dialog(ui) != null && ui.canAct()
-                && dialog(ui).getButton(AlertDialog.BUTTON_NEUTRAL) != null), "status editor ready");
+        await(() -> onMain(() -> dialog(ui) != null && ui.canAct()), "status editor ready");
         onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_NEUTRAL).performClick());
-        runOnMainSync(() -> {
-            editInput(ui).setText(name);
-            dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
-        });
-        await(() -> onMain(() -> ui.canAct() && dialog(ui) != null && described(dialogRoot(ui), "欄位選項 " + name) != null
-                && action(ui, "狀態欄 " + name) != null), "new status is available");
+        editColumnName(ui, name);
+        await(() -> onMain(() -> described(dialogRoot(ui), "欄位選項 " + name) != null
+                && action(ui, "狀態欄 " + name) == null), "new column stays staged");
     }
 
     private static boolean inColumn(Vault vault, String clip, String column) {
@@ -987,7 +1110,7 @@ public final class PinbaoRegression extends Instrumentation {
             vault.protectEntry(image.id(), "");
             check(vault.entry(text.id()).displayTitle().equals("工作帳號 副本"), "conversion description");
             check(vault.entry(image.id()).displayTitle().equals("****"), "blank description falls back to mask");
-            check(vault.addText(marker, true, "new capture").displayTitle().equals("工作帳號 副本"),
+            check(vault.captureText(marker, true, "new capture", null, true).entry().displayTitle().equals("工作帳號 副本"),
                     "duplicate capture preserves the existing description");
             vault.updateText(text.id(), marker + " edited", TextFormat.PLAIN);
             check(vault.entry(text.id()).displayTitle().equals("工作帳號 副本"), "content edits preserve description");

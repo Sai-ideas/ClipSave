@@ -485,7 +485,7 @@ final class DraftWorkspace {
         int selected = selection.count(group.members());
         boolean allSelected = selected == group.members().size();
         String groupStatus = allSelected ? "全選" : selected == 0 ? "未選" : "部分選取";
-        Button groupSelection = activity.toolbarControl(selection.active() ? groupStatus : "選取",
+        Button groupSelection = activity.toolbarControl(groupStatus,
                 group.title() + "，" + groupStatus + "，" + (allSelected ? "取消整組選取" : "選取整組"), toggleGroup);
         groupSelection.setSelected(allSelected);
         if (!reading) {
@@ -498,16 +498,12 @@ final class DraftWorkspace {
                 header.addView(foldButton(!group.collapsed(), "串聯 " + group.title(), toggleFold));
                 header.addView(activity.toolbarControl("選項", "串聯選項 " + group.title(), () -> groupOptions(draft, group)));
             }
-            header.addView(groupSelection);
+            if (selection.active()) header.addView(groupSelection);
             container.addView(header);
         } else if (selection.active()) {
             container.addView(groupSelection);
         } else if (group.collapsed()) {
             Button expand = activity.toolbarControl("▸ 展開串聯", "展開串聯 " + group.title(), toggleFold);
-            expand.setOnLongClickListener(view -> {
-                toggleGroup.run();
-                return true;
-            });
             container.addView(expand);
         }
         if (group.collapsed()) {
@@ -649,6 +645,13 @@ final class DraftWorkspace {
                 : ListCards.preview(activity, block.listItems(), block.listStyle(), block.expanded(), editing,
                         () -> toggleSelected(draft, block.id()),
                         (value, failure) -> replaceBlock(draft, index, value, block.listStyle().format, failure));
+        if (content instanceof TextView || content instanceof ImageView) {
+            content.setOnLongClickListener(view -> {
+                toggleSelected(draft, block.id());
+                return true;
+            });
+            if (selecting) content.setOnClickListener(view -> toggleSelected(draft, block.id()));
+        }
         if (!block.expanded()) {
             if (content instanceof TextView text) {
                 text.setMaxLines(3);
@@ -767,11 +770,16 @@ final class DraftWorkspace {
             if (fold != null) {
                 fold.setVisibility(foldable ? View.VISIBLE : View.INVISIBLE);
             } else {
-                body.setOnClickListener(foldable ? view -> {
+                View.OnClickListener click = foldable ? view -> {
                     if (activity.canAct()) action.run();
-                } : null);
+                } : null;
+                body.setOnClickListener(click);
                 body.setClickable(foldable);
                 body.setFocusable(foldable);
+                if (content instanceof TextView) {
+                    content.setOnClickListener(click);
+                    content.setClickable(foldable);
+                }
                 body.setAccessibilityDelegate(foldable ? new View.AccessibilityDelegate() {
                     @Override public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
                         super.onInitializeAccessibilityNodeInfo(host, info);
@@ -990,10 +998,6 @@ final class DraftWorkspace {
         ImageView view = CardImages.view(activity, "拼報圖片", image);
         if (!selection.active()) view.setOnClickListener(ignored ->
                 activity.openImageViewer(draft.sensitive(), () -> activity.decodeViewImage(vault.draftImage(draft, block))));
-        if (!selection.active()) view.setOnLongClickListener(ignored -> {
-            toggleSelected(draft, block.id());
-            return true;
-        });
         return view;
     }
 

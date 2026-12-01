@@ -168,6 +168,20 @@ record ClipBoard(List<Column> columns, Map<String, String> assignments, String d
         return new ClipBoard(next, moved, defaultId.equals(removed.id()) ? replacement.id() : defaultId, updated);
     }
 
+    ClipBoard applyManagement(ClipBoard staged) {
+        Map<String, Times> stamps = new HashMap<>(times);
+        long now = System.currentTimeMillis();
+        // A removal is only effective when the user confirms the entire edit.
+        for (var assignment : staged.assignments().entrySet()) {
+            String id = assignment.getKey();
+            Times previous = stamps.get(id);
+            if (previous != null && !columnOf(id).equals(assignment.getValue())) {
+                stamps.put(id, new Times(previous.created(), now));
+            }
+        }
+        return new ClipBoard(staged.columns(), staged.assignments(), staged.first().id(), stamps);
+    }
+
     JSONObject toJson() throws Exception {
         JSONArray ordered = new JSONArray();
         for (Column column : columns) {
