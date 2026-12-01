@@ -38,6 +38,7 @@ final class Vault {
     static final int MAX_CLIP_TITLE = 80;
     static final int MAX_ATTACHMENT = 16 * 1024 * 1024;
     private static final int MAX_ENTRIES = 200;
+    static final int MAX_TRASH_ENTRIES = 200;
     private static final int MAX_DRAFTS = 30;
     private static final int MAX_DRAFT_TEXT = 500_000;
     private static final long MAX_MEDIA_TOTAL = 96L * 1024 * 1024;
@@ -425,6 +426,9 @@ final class Vault {
     synchronized void trashClips(Set<String> ids, boolean verified) throws Exception {
         if (ids.isEmpty()) return;
         load();
+        if (ids.size() > MAX_TRASH_ENTRIES - trash.size()) {
+            throw new Limit("垃圾桶最多可放 " + MAX_TRASH_ENTRIES + " 張剪輯。請先到「更多 → 垃圾桶」清出空間。");
+        }
         Map<String, TrashMark> next = new HashMap<>(trash);
         long now = System.currentTimeMillis();
         for (String id : ids) {

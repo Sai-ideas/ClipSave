@@ -1,6 +1,8 @@
 package dev.local.clipvault;
 
 import android.app.AlertDialog;
+import android.view.KeyEvent;
+import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -11,23 +13,27 @@ import java.util.List;
 final class ClipBoardEditor {
     private final MainActivity activity;
     private final ClipBoard board;
+    private final List<ClipBoard.Column> order;
+    private LinearLayout rows;
+    private DraftReorder reorder;
+    private AlertDialog editor;
+    private boolean saving;
 
     ClipBoardEditor(MainActivity activity, ClipBoard board) {
         this.activity = activity;
         this.board = board;
+        order = new ArrayList<>(board.columns());
     }
 
     void show() {
-        List<ClipBoard.Column> columns = board.columns();
-        LinearLayout rows = activity.dialogBody();
+        rows = activity.dialogBody();
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(rows);
         DraftReorder.routeEvents(scroll);
         int gap = activity.dp(8);
-        DraftReorder reorder = new DraftReorder(scroll, rows, activity::canAct,
-                (from, to) -> activity.changeBoard(board, () -> board.reorderTo(from, to)),
-                gap, activity.getColor(R.color.vault_accent));
-        for (ClipBoard.Column column : columns) {
+        reorder = new DraftReorder(scroll, rows, this::canEdit,
+                this::move, gap, activity.getColor(R.color.vault_accent));
+        for (ClipBoard.Column column : order) {
             LinearLayout card = activity.row();
             card.setBackground(activity.panel(14));
             Button handle = activity.toolbarControl("☰", "拖曳排序 " + column.name(), () -> editColumn(column));
@@ -42,41 +48,106 @@ final class ClipBoardEditor {
             rows.addView(card, activity.margins(-1, -2, 0, 8));
             reorder.addCard(card, handle);
         }
-        AlertDialog.Builder editor = new AlertDialog.Builder(activity).setTitle("管理狀態欄")
-                .setView(scroll).setNegativeButton("完成", null);
-        if (columns.size() < ClipBoard.MAX_COLUMNS) {
-            editor.setNeutralButton("新增狀態欄", (dialog, which) -> editName(null));
+        AlertDialog.Builder builder = new AlertDialog.Builder(activity).setTitle("管理狀態欄")
+                .setView(scroll).setNegativeButton("取消", null).setPositiveButton("確認", null);
+        if (order.size() < ClipBoard.MAX_COLUMNS) {
+            builder.setNeutralButton("新增狀態欄", (dialog, which) -> editName(null));
         }
-        activity.show(editor);
+        editor = activity.show(builder);
+        editor.setCanceledOnTouchOutside(false);
+        editor.setOnKeyListener((dialog, key, event) -> {
+            if (key != KeyEvent.KEYCODE_BACK) return false;
+            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) back();
+            return true;
+        });
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            editor.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::back);
+        }
+        editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> saveOrder());
+        updateButtons();
+    }
+
+    private boolean hasChanges() {
+        return !order.equals(board.columns());
+    }
+
+    private boolean canEdit() {
+        return !saving && activity.canAct();
+    }
+
+    private void move(int from, int to) {
+        if (!canEdit()) return;
+        order.add(to, order.remove(from));
+        View card = reorder.moveRegisteredCard(from, to);
+        rows.removeView(card);
+        rows.addView(card, to);
+        updateButtons();
+    }
+
+    private void updateButtons() {
+        editor.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(hasChanges() && !saving);
+        editor.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(!saving);
+        Button add = editor.getButton(AlertDialog.BUTTON_NEUTRAL);
+        if (add != null) add.setEnabled(!hasChanges() && !saving);
+    }
+
+    private void saveOrder() {
+        if (!canEdit() || !hasChanges()) return;
+        saving = true;
+        updateButtons();
+        ClipBoard updated = new ClipBoard(order, board.assignments(), board.defaultId(), board.times());
+        activity.saveColumnOrder(board, updated, editor::dismiss, () -> {
+            saving = false;
+            if (editor.isShowing()) updateButtons();
+        });
+    }
+
+    private void back() {
+        if (saving) return;
+        if (!hasChanges()) {
+            editor.dismiss();
+            return;
+        }
+        AlertDialog confirmation = new AlertDialog.Builder(activity).setTitle("放棄欄位排序？")
+                .setNegativeButton("繼續編輯", null)
+                .setPositiveButton("放棄", (dialog, which) -> editor.dismiss())
+                .create();
+        activity.showAbove(confirmation);
     }
 
     private void editColumn(ClipBoard.Column column) {
+        if (!canEdit()) return;
         List<String> labels = new ArrayList<>();
         List<Runnable> actions = new ArrayList<>();
-        labels.add("重新命名");
-        actions.add(() -> editName(column));
-        if (!column.id().equals(board.defaultId())) {
-            labels.add("設為預設收錄欄");
-            actions.add(() -> activity.changeBoard(board, () -> board.withDefault(column)));
+        if (!hasChanges()) {
+            labels.add("重新命名");
+            actions.add(() -> editName(column));
+            if (!column.id().equals(board.defaultId())) {
+                labels.add("設為預設收錄欄");
+                actions.add(() -> activity.changeBoard(board, () -> board.withDefault(column)));
+            }
+            labels.add("卡片排序");
+            actions.add(() -> pickSort(column));
         }
-        labels.add("卡片排序");
-        actions.add(() -> pickSort(column));
-        int index = board.index(column.id());
+        int index = order.indexOf(column);
         if (index > 0) {
             labels.add("上移");
-            actions.add(() -> activity.changeBoard(board, () -> board.reorder(column, -1)));
+            actions.add(() -> move(index, index - 1));
         }
-        if (index + 1 < board.columns().size()) {
+        if (index + 1 < order.size()) {
             labels.add("下移");
-            actions.add(() -> activity.changeBoard(board, () -> board.reorder(column, 1)));
+            actions.add(() -> move(index, index + 1));
         }
-        if (board.columns().size() > 1) {
+        if (!hasChanges() && order.size() > 1) {
             labels.add("移除欄位");
             actions.add(() -> pickReplacement(column));
         }
-        activity.show(new AlertDialog.Builder(activity).setTitle(column.name())
+        AlertDialog menu = new AlertDialog.Builder(activity).setTitle(column.name())
                 .setItems(labels.toArray(new String[0]), (dialog, which) -> actions.get(which).run())
-                .setNegativeButton("返回", (dialog, which) -> show()));
+                .setNegativeButton("返回", null).create();
+        menu.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        activity.showAbove(menu);
     }
 
     private void pickSort(ClipBoard.Column column) {
@@ -86,7 +157,7 @@ final class ClipBoardEditor {
         activity.show(new AlertDialog.Builder(activity).setTitle("卡片排序")
                 .setSingleChoiceItems(labels, column.sort().ordinal(), (dialog, which) ->
                         activity.changeBoard(board, () -> board.sortBy(column, sorts[which])))
-                .setNegativeButton("返回", (dialog, which) -> editColumn(column)));
+                .setNegativeButton("返回", (dialog, which) -> { show(); editColumn(column); }));
     }
 
     private void editName(ClipBoard.Column column) {
@@ -111,6 +182,6 @@ final class ClipBoardEditor {
                                     "移動並移除", () -> activity.changeBoard(board,
                                             () -> board.remove(column, replacement)));
                         })
-                .setNegativeButton("返回", (dialog, which) -> editColumn(column)));
+                .setNegativeButton("返回", (dialog, which) -> { show(); editColumn(column); }));
     }
 }

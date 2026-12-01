@@ -1674,6 +1674,19 @@ public final class MainActivity extends Activity {
         }, "已更新狀態欄", () -> new ClipBoardEditor(this, board).show());
     }
 
+    void saveColumnOrder(ClipBoard expected, ClipBoard updated, Runnable done, Runnable failure) {
+        run(() -> {
+            vault.updateBoard(expected, updated);
+            return snapshot();
+        }, next -> {
+            boolean sameCards = entries.equals(next.entries());
+            updateSnapshot(next);
+            if (sameCards) bindStatusTabs();
+            else render();
+            done.run();
+        }, failure);
+    }
+
     boolean canAct() {
         return resumed && !locked && !busy;
     }

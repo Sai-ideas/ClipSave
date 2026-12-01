@@ -35,7 +35,7 @@ final class DraftReorder {
     private float pointerY;
     private final Runnable autoScroll = this::scrollTowardPointer;
 
-    private record Drag(DraftReorder owner, int origin, Runnable clearReady) {}
+    private record Drag(DraftReorder owner, View card, Runnable clearReady) {}
 
     DraftReorder(ScrollView scroll, View page, BooleanSupplier canStart, BiConsumer<Integer, Integer> move,
                  int cardGap, int accent) {
@@ -59,16 +59,21 @@ final class DraftReorder {
     }
 
     void addCard(View card, Button handle) {
-        int index = cards.size();
         cards.add(card);
-        DragGesture gesture = new DragGesture(handle, index);
+        DragGesture gesture = new DragGesture(handle, card);
         handle.setOnTouchListener(gesture);
         handle.setOnLongClickListener(view -> gesture.arm());
     }
 
+    View moveRegisteredCard(int from, int to) {
+        View card = cards.remove(from);
+        cards.add(to, card);
+        return card;
+    }
+
     private final class DragGesture implements View.OnTouchListener {
         private final Button handle;
-        private final int index;
+        private final View card;
         private final Drawable background;
         private final ColorStateList textColors;
         private float startX;
@@ -77,9 +82,9 @@ final class DraftReorder {
         private boolean ready;
         private boolean dragging;
 
-        DragGesture(Button handle, int index) {
+        DragGesture(Button handle, View card) {
             this.handle = handle;
-            this.index = index;
+            this.card = card;
             background = handle.getBackground();
             textColors = handle.getTextColors();
         }
@@ -124,7 +129,7 @@ final class DraftReorder {
                         view.setPressed(false);
                         dragging = true;
                         if (view.startDragAndDrop(null, new View.DragShadowBuilder(view),
-                                new Drag(DraftReorder.this, index, this::clearReady), 0)) return true;
+                                new Drag(DraftReorder.this, card, this::clearReady), 0)) return true;
                         clearReady();
                     }
                 }
@@ -142,8 +147,8 @@ final class DraftReorder {
     private boolean handleDrag(DragEvent event, Drag drag) {
         switch (event.getAction()) {
             case DragEvent.ACTION_DRAG_STARTED -> {
-                origin = drag.origin();
-                cards.get(origin).setAlpha(0.55f);
+                origin = cards.indexOf(drag.card());
+                drag.card().setAlpha(0.55f);
             }
             case DragEvent.ACTION_DRAG_LOCATION -> {
                 pointerX = event.getX();
@@ -168,7 +173,7 @@ final class DraftReorder {
             case DragEvent.ACTION_DRAG_ENDED -> {
                 scroll.removeCallbacks(autoScroll);
                 showInsertionLine(-1);
-                if (origin >= 0) cards.get(origin).setAlpha(1f);
+                drag.card().setAlpha(1f);
                 origin = -1;
                 drag.clearReady().run();
             }

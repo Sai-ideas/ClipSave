@@ -42,6 +42,7 @@ public final class PinbaoRegression extends Instrumentation {
     private boolean markdownMediaOnly;
     private boolean articleImagesOnly;
     private boolean managementOnly;
+    private String reportTrashTimings = "";
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
@@ -61,6 +62,7 @@ public final class PinbaoRegression extends Instrumentation {
             if (managementOnly) {
                 cardManagement(vault, UUID.randomUUID().toString());
                 cardManagementProtection(vault, UUID.randomUUID().toString());
+                trashCapacity();
             } else {
                 if (!contentOnly && !linksOnly && !cardsOnly && !markdownMediaOnly && !articleImagesOnly) {
                     checklist();
@@ -84,7 +86,7 @@ public final class PinbaoRegression extends Instrumentation {
                     : cardsOnly ? "shared cards" : linksOnly ? "URL and video preview"
                     : (contentOnly ? "" : "Pinbao, ") + "content editing, previews, and shared cards";
             report.putString("stream", "PASS " + suite + " at " + config.screenWidthDp
-                    + "dp, font scale " + config.fontScale + ", density " + dpi + "dpi\n");
+                    + "dp, font scale " + config.fontScale + ", density " + dpi + "dpi\n" + reportTrashTimings);
             finish(Activity.RESULT_OK, report);
         } catch (Throwable error) {
             report.putString("stream", android.util.Log.getStackTraceString(error));
@@ -133,8 +135,7 @@ public final class PinbaoRegression extends Instrumentation {
                 full.add("欄位六");
                 throw new AssertionError("a sixth column was accepted");
             } catch (Vault.Limit expected) {}
-            check(board.reorder(board.columns().get(1), -1).columnOf(a.id()).equals(first),
-                    "reordering keeps existing card assignments");
+            columnOrderEditor(ui, vault, board);
             swipeClip(ui, a.content(), 1);
             await(() -> inColumn(vault, a.id(), middle) && onMain(ui::canAct), "right swipe moves to the adjacent column");
             var constructor = Vault.class.getDeclaredConstructor(android.content.Context.class);
@@ -174,7 +175,7 @@ public final class PinbaoRegression extends Instrumentation {
 
             onMain(() -> action(ui, "管理狀態欄").performClick());
             onMain(() -> described(dialogRoot(ui), "欄位選項 進行中").performClick());
-            onMain(() -> choose(dialog(ui).getListView(), "移除欄位"));
+            onMain(() -> choose(dialogField(ui, "overlay").getListView(), "移除欄位"));
             onMain(() -> choose(dialog(ui).getListView(), "完成"));
             onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
             await(() -> inColumn(vault, outside.id(), last) && onMain(ui::canAct), "removing the column moves its cards");
@@ -216,6 +217,61 @@ public final class PinbaoRegression extends Instrumentation {
             vault.deleteClips(Set.of(a.id(), b.id(), outside.id(), keep.id()));
             vault.updateBoard(vault.board(), original);
         }
+    }
+
+    private void columnOrderEditor(MainActivity ui, Vault vault, ClipBoard original) throws Exception {
+        String first = original.columns().get(0).name();
+        onMain(() -> action(ui, "管理狀態欄").performClick());
+        AlertDialog editor = onMain(() -> dialog(ui));
+        dragColumn(ui, first, "完成");
+        dragColumn(ui, "進行中", first);
+        check(vault.board().equals(original), "consecutive drops do not save the column order");
+        check(onMain(() -> dialog(ui) == editor
+                        && center(columnHandle(ui, "完成")).y() < center(columnHandle(ui, first)).y()
+                        && center(columnHandle(ui, first)).y() < center(columnHandle(ui, "進行中")).y()),
+                "consecutive drops change the rows in the same dialog");
+        Point outside = new Point(ui.dp(26), ui.dp(60));
+        long down = SystemClock.uptimeMillis();
+        dragEvent(down, MotionEvent.ACTION_DOWN, outside);
+        dragEvent(down, MotionEvent.ACTION_UP, outside);
+        check(onMain(() -> editor.isShowing()), "outside tap does not dismiss the editor");
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);
+        await(() -> onMain(() -> dialogField(ui, "overlay") != null), "Back asks before discarding the order");
+        onMain(() -> dialogField(ui, "overlay").getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+        onMain(() -> editor.getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+        check(vault.board().equals(original), "Cancel discards the local order");
+
+        onMain(() -> action(ui, "管理狀態欄").performClick());
+        onMain(() -> described(dialogRoot(ui), "欄位選項 進行中").performClick());
+        onMain(() -> choose(dialogField(ui, "overlay").getListView(), "上移"));
+        check(vault.board().equals(original), "accessible up action also stages the order");
+        onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+        ClipBoard moved = original.reorderTo(1, 0);
+        await(() -> onMain(() -> ui.canAct() && dialog(ui) == null), "confirm closes the editor after saving");
+        check(vault.board().equals(moved), "Confirm saves the order along with existing card assignments and settings");
+        check(onMain(() -> center(action(ui, "狀態欄 進行中")).x() < center(action(ui, "狀態欄 " + first)).x()),
+                "confirm updates the main tab order");
+        onMain(() -> action(ui, "管理狀態欄").performClick());
+        onMain(() -> described(dialogRoot(ui), "欄位選項 " + first).performClick());
+        onMain(() -> choose(dialogField(ui, "overlay").getListView(), "上移"));
+        onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+        await(() -> onMain(() -> ui.canAct() && dialog(ui) == null), "restore fixture order");
+        check(vault.board().equals(original), "reopening starts from the most recently saved order");
+    }
+
+    private static View columnHandle(MainActivity ui, String name) {
+        return described(dialogRoot(ui), "拖曳排序 " + name);
+    }
+
+    private void dragColumn(MainActivity ui, String from, String after) {
+        await(() -> onMain(() -> dialog(ui).getWindow().getDecorView().hasWindowFocus()), "editor focused");
+        Point handle = onMain(() -> center(columnHandle(ui, from)));
+        Point target = onMain(() -> lowerPart((View) columnHandle(ui, after).getParent(), handle.x()));
+        long drag = startDrag(handle, target);
+        dragEvent(drag, MotionEvent.ACTION_UP, target);
+        await(() -> onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).isEnabled()
+                        && center(columnHandle(ui, after)).y() < center(columnHandle(ui, from)).y()),
+                "drag changes only the displayed column order");
     }
 
     private void cardManagementProtection(Vault vault, String marker) throws Exception {
@@ -278,6 +334,130 @@ public final class PinbaoRegression extends Instrumentation {
             vault.deleteDraft(vault.draft(draft.id()));
             vault.deleteClips(both);
             vault.updateBoard(vault.board(), original);
+        }
+    }
+
+    private void trashCapacity() throws Exception {
+        var directory = java.nio.file.Files.createTempDirectory(getTargetContext().getCacheDir().toPath(), "trash-cap-");
+        var context = new android.content.ContextWrapper(getTargetContext()) {
+            @Override public java.io.File getNoBackupFilesDir() { return directory.toFile(); }
+        };
+        var constructor = Vault.class.getDeclaredConstructor(android.content.Context.class);
+        constructor.setAccessible(true);
+        Vault vault = constructor.newInstance(context);
+        try {
+            ClipBoard original = vault.board();
+            ClipBoard configured = original.add("待處理二");
+            vault.updateBoard(original, configured);
+
+            // Seed representative long clips in a single write. Exercise the public storage operations below.
+            var commit = Vault.class.getDeclaredMethod("commit", ArrayList.class, int.class);
+            commit.setAccessible(true);
+            ArrayList<Vault.Entry> fixture = new ArrayList<>();
+            Set<String> firstBatch = new java.util.LinkedHashSet<>();
+            char[] chars = new char[Vault.MAX_TEXT - 4];
+            Arrays.fill(chars, 'a');
+            String body = new String(chars);
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < Vault.MAX_TRASH_ENTRIES - 1; i++) {
+                String id = UUID.randomUUID().toString();
+                fixture.add(new Vault.Entry(id, "text/plain", body + i, now, 0,
+                        false, false, false, "", "", "", TextFormat.PLAIN));
+                firstBatch.add(id);
+            }
+            commit.invoke(vault, fixture, 0);
+            long started = SystemClock.elapsedRealtime();
+            vault.trashClips(firstBatch, false);
+            long batchMs = SystemClock.elapsedRealtime() - started;
+            Vault.Entry secure = vault.addText("private fixture", true, "私密標題");
+            Vault.Entry general = vault.addText("public fixture", false, "");
+            Set<String> mixed = Set.of(secure.id(), general.id());
+            expectTrashLimit(vault, mixed);
+            check(vault.list().containsAll(List.of(secure, general)) && vault.trashed().size() == fixture.size(),
+                    "a two-card batch with one free slot preserves every card");
+
+            byte[] png = android.util.Base64.decode(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD18AAAAASUVORK5CYII=", 0);
+            Vault.Entry image = vault.addAttachment("image/png", "fixture.png", png, false, "");
+            Draft draft = vault.createDraft("容量測試");
+            draft = vault.addDraftClips(draft.id(), List.of(image.id()), false);
+            vault.trashClips(Set.of(image.id()), false);
+            expectTrashLimit(vault, Set.of(general.id()));
+            check(vault.entry(general.id()).equals(general), "a single card still exists after exceeding capacity");
+
+            Vault reopened = constructor.newInstance(context);
+            started = SystemClock.elapsedRealtime();
+            check(reopened.list().containsAll(List.of(secure, general)), "active clips persist after reopening a full trash");
+            long coldMs = SystemClock.elapsedRealtime() - started;
+            check(reopened.trashed().size() == Vault.MAX_TRASH_ENTRIES, "full trash persists independently of active clips");
+            started = SystemClock.elapsedRealtime();
+            reopened.moveClip(general.id(), original.first().id(), configured.columns().get(1).id());
+            long moveMs = SystemClock.elapsedRealtime() - started;
+            reopened.purgeClips(Set.of(image.id()), false);
+            check(Arrays.equals(reopened.draftImage(draft, draft.blocks().get(0)), png),
+                    "purging a clip keeps attachments referenced by Pinbao");
+
+            try {
+                reopened.trashClips(Set.of(secure.id()), false);
+                throw new AssertionError("private card was trashed without verification");
+            } catch (Vault.Limit expected) {
+                check(expected.getMessage().contains("驗證"), "an available slot still requires verification");
+            }
+            reopened.trashClips(Set.of(secure.id()), true);
+            String firstId = fixture.get(0).id();
+            reopened.restoreClips(Set.of(firstId));
+            check(reopened.entry(firstId).id().equals(firstId), "restoring clears one slot");
+            reopened.trashClips(Set.of(general.id()), false);
+            check(reopened.trashed().size() == Vault.MAX_TRASH_ENTRIES, "clearing one slot allows another clip to enter");
+            legacyOverfullTrash(reopened, constructor, context, firstId);
+            reportTrashTimings = "Trash timings at 199 × ~20,000 characters (ms): batch " + batchMs
+                    + ", cold read " + coldMs + ", move " + moveMs + "\n";
+        } finally {
+            try (var files = java.nio.file.Files.walk(directory)) {
+                for (var path : files.sorted(java.util.Comparator.reverseOrder()).toArray(java.nio.file.Path[]::new)) {
+                    java.nio.file.Files.delete(path);
+                }
+            }
+        }
+    }
+
+    private static void legacyOverfullTrash(Vault vault, java.lang.reflect.Constructor<Vault> constructor,
+                                            android.content.Context context, String extraId) throws Exception {
+        Vault.Entry active = vault.addText("still active after loading legacy trash", false, "");
+        // Write an old-format state that could only have been produced before the limit existed.
+        var entriesField = Vault.class.getDeclaredField("entries");
+        var trashField = Vault.class.getDeclaredField("trash");
+        entriesField.setAccessible(true);
+        trashField.setAccessible(true);
+        var marks = (java.util.Map<?, ?>) trashField.get(vault);
+        var markConstructor = Class.forName(Vault.class.getName() + "$TrashMark").getDeclaredConstructor(String.class, long.class);
+        markConstructor.setAccessible(true);
+        ClipBoard board = vault.board();
+        var legacyMarks = new java.util.HashMap<Object, Object>(marks);
+        legacyMarks.put(extraId, markConstructor.newInstance(board.columnOf(extraId), System.currentTimeMillis()));
+        var write = Vault.class.getDeclaredMethod("commit", ArrayList.class, int.class, List.class, ClipBoard.class, java.util.Map.class);
+        write.setAccessible(true);
+        write.invoke(vault, entriesField.get(vault), 0, vault.drafts(), board, legacyMarks);
+
+        Vault reopened = constructor.newInstance(context);
+        check(reopened.trashed().size() == Vault.MAX_TRASH_ENTRIES + 1, "legacy overfull trash is preserved");
+        expectTrashLimit(reopened, Set.of(active.id()));
+        reopened.restoreClips(Set.of(extraId));
+        check(reopened.entry(extraId).id().equals(extraId), "overfull trash still allows restoration");
+        expectTrashLimit(reopened, Set.of(active.id()));
+        String remove = reopened.trashed().stream().filter(item -> !item.entry().sensitive())
+                .findFirst().orElseThrow().entry().id();
+        reopened.purgeClips(Set.of(remove), false);
+        reopened.trashClips(Set.of(active.id()), false);
+        check(reopened.trashed().size() == Vault.MAX_TRASH_ENTRIES, "normal operation resumes after legacy trash is cleared");
+    }
+
+    private static void expectTrashLimit(Vault vault, Set<String> ids) throws Exception {
+        try {
+            vault.trashClips(ids, true);
+            throw new AssertionError("trash exceeded its capacity");
+        } catch (Vault.Limit expected) {
+            check(expected.getMessage().contains("垃圾桶最多"), "over-capacity action explains how to free space");
         }
     }
 
