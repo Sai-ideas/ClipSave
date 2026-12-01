@@ -268,12 +268,10 @@ public final class PinbaoRegression extends Instrumentation {
             check(vault.draft(draft.id()).blocks().get(0).content().equals(prepended), "new block follows preferred position");
 
             scrollToPortrait(screen);
-            await(() -> onMain(() -> draftPortrait(screen).getDrawable() instanceof android.graphics.drawable.BitmapDrawable d
-                    && d.getBitmap().getHeight() == screen.dp(120)), "collapsed portrait decodes to 120dp at device density");
+            await(() -> onMain(() -> draftPortraitHeight(screen) == screen.dp(120)), "collapsed portrait decodes to 120dp at device density");
             onMain(() -> action(screen, "切換為精簡模式").performClick());
             scrollToPortrait(screen);
-            await(() -> onMain(() -> draftPortrait(screen).getDrawable() instanceof android.graphics.drawable.BitmapDrawable d
-                    && d.getBitmap().getHeight() > screen.dp(120)),
+            await(() -> onMain(() -> draftPortraitHeight(screen) > screen.dp(120)),
                     "compact portrait decodes a larger bitmap for the expanded viewport");
             check(!vault.draft(draft.id()).blocks().get(2).expanded(), "compact image expansion preserves the saved fold");
         } finally {
@@ -291,7 +289,14 @@ public final class PinbaoRegression extends Instrumentation {
     private static android.widget.ImageView draftPortrait(MainActivity screen) {
         int[] remaining = {2};
         return (android.widget.ImageView) find(root(screen), view ->
-                view instanceof android.widget.ImageView && "拼報圖片".equals(view.getContentDescription()) && --remaining[0] == 0);
+                view instanceof android.widget.ImageView && ("拼報圖片".equals(view.getContentDescription())
+                        || "圖片無法顯示".equals(view.getContentDescription())) && --remaining[0] == 0);
+    }
+
+    private static int draftPortraitHeight(MainActivity screen) {
+        var image = draftPortrait(screen);
+        return image != null && image.getDrawable() instanceof android.graphics.drawable.BitmapDrawable bitmap
+                ? bitmap.getBitmap().getHeight() : 0;
     }
 
     private void scrollToPortrait(MainActivity screen) throws Exception {
