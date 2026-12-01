@@ -477,6 +477,17 @@ final class DraftWorkspace {
 
         boolean editing = !reading && !selection.active();
         Runnable toggleFold = () -> saveDraft(draft, draft.toggleGroup(group));
+        Runnable toggleGroup = () -> {
+            if (!activity.canAct()) return;
+            selection.toggleGroup(group.members());
+            renderDraft(draft);
+        };
+        int selected = selection.count(group.members());
+        boolean allSelected = selected == group.members().size();
+        String groupStatus = allSelected ? "全選" : selected == 0 ? "未選" : "部分選取";
+        Button groupSelection = activity.toolbarControl(selection.active() ? groupStatus : "選取",
+                group.title() + "，" + groupStatus + "，" + (allSelected ? "取消整組選取" : "選取整組"), toggleGroup);
+        groupSelection.setSelected(allSelected);
         if (!reading) {
             LinearLayout header = activity.row();
             Button title = dragTitle(group.title(), "排序串聯 " + group.title() + "，拖曳可移動整組", order);
@@ -487,14 +498,20 @@ final class DraftWorkspace {
                 header.addView(foldButton(!group.collapsed(), "串聯 " + group.title(), toggleFold));
                 header.addView(activity.toolbarControl("選項", "串聯選項 " + group.title(), () -> groupOptions(draft, group)));
             }
+            header.addView(groupSelection);
             container.addView(header);
-        } else if (group.collapsed() && !selection.active()) {
-            container.addView(activity.toolbarControl("▸ 展開串聯", "展開串聯 " + group.title(), toggleFold));
+        } else if (selection.active()) {
+            container.addView(groupSelection);
+        } else if (group.collapsed()) {
+            Button expand = activity.toolbarControl("▸ 展開串聯", "展開串聯 " + group.title(), toggleFold);
+            expand.setOnLongClickListener(view -> {
+                toggleGroup.run();
+                return true;
+            });
+            container.addView(expand);
         }
         if (group.collapsed()) {
             if (selection.active()) {
-                int selected = 0;
-                for (String id : group.members()) if (selection.contains(id)) selected++;
                 container.addView(activity.text("已選 " + selected + "／" + group.members().size() + " 張", 13, accent, true));
             }
             return container;
@@ -523,13 +540,20 @@ final class DraftWorkspace {
     }
 
     private void deleteSelected(Draft draft) {
-        Set<String> selected = selection.snapshot();
+        removeBlocks(draft, selection.snapshot());
+    }
+
+    private void removeBlocks(Draft draft, Set<String> selected) {
         if (selected.isEmpty()) return;
-        activity.confirmCardDeletion(selected.size(), "所選卡片會從這份拼報移除，來源剪輯會保留。", () -> {
-                    ArrayList<Draft.Block> remaining = new ArrayList<>(draft.blocks());
-                    remaining.removeIf(block -> selected.contains(block.id()));
-                    saveSelectionChange(draft, draft.withContent(draft.title(), remaining));
-                }, draft.sensitive());
+        boolean secure = draft.manualLock() || draft.blocks().stream()
+                .anyMatch(block -> selected.contains(block.id()) && block.sensitive());
+        activity.confirmCardDeletion(selected.size(), "所選卡片會從這份拼報移除，來源剪輯會保留。", () ->
+                activity.authorize(secure, "驗證後刪除私密卡片", () -> activity.runForeground(
+                        () -> editorData(vault.removeDraftBlocks(draft, selected, secure), null), stored -> {
+                            selection.exit();
+                            if (current != null && current.id().equals(draft.id())) renderDraft(stored);
+                            else if (active) openShelf();
+                        })), draft.sensitive());
     }
 
     private void createGroup(Draft draft) {
@@ -888,11 +912,7 @@ final class DraftWorkspace {
     }
 
     private void removeBlock(Draft draft, int index) {
-        activity.confirm("移除區塊", "這個區塊將從拼報移除。", "移除", () -> {
-            ArrayList<Draft.Block> blocks = new ArrayList<>(draft.blocks());
-            blocks.remove(index);
-            update(draft, draft.title(), blocks);
-        });
+        removeBlocks(draft, Collections.singleton(draft.blocks().get(index).id()));
     }
 
     private void addDeleteAction(LinearLayout actions, Draft draft) {

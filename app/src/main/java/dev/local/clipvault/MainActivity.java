@@ -97,6 +97,7 @@ public final class MainActivity extends Activity {
     private TextView listTitle;
     private TextView listCount;
     private List<Vault.Entry> entries = Collections.emptyList();
+    private LinearLayout undoBar;
     private AlertDialog dialog;
     private AlertDialog overlay;
     private boolean locked;
@@ -270,7 +271,7 @@ public final class MainActivity extends Activity {
         heading.setMarginStart(dp(8));
         header.addView(title, heading);
         header.addView(toolbarControl("欄位", "管理狀態欄", () -> new ClipBoardEditor(this, board).show()));
-        header.addView(toolbarControl("設定", "剪存設定", this::settings));
+        header.addView(toolbarControl("更多", "剪輯更多", this::clipMenu));
         toolbar.addView(header);
 
         LinearLayout actions = row();
@@ -470,6 +471,7 @@ public final class MainActivity extends Activity {
     }
 
     private void startScreen() {
+        dismissUndo();
         dismissDialog();
         linkPreviews.background();
         linkPreviews.clearCards();
@@ -552,6 +554,7 @@ public final class MainActivity extends Activity {
                     && !entry.tag().toLowerCase(Locale.ROOT).contains(query)))) continue;
             visible.add(entry);
         }
+        board.sortEntries(visible, activeColumn);
         return visible;
     }
 
@@ -602,7 +605,10 @@ public final class MainActivity extends Activity {
 
     private LinearLayout card(Vault.Entry entry) {
         SwipeClipCard card = new SwipeClipCard(this, () -> canAct() && !clipSelection.active(),
-                direction -> swipeClip(entry, direction));
+                direction -> {
+                    ClipBoard.Column target = board.adjacent(board.columnOf(entry.id()), direction);
+                    return target == null ? "移到垃圾桶" : "移至 " + target.name();
+                }, (view, direction) -> swipeClip(entry, view, direction));
         boolean selecting = clipSelection.active();
         Runnable toggle = () -> {
             if (!canAct()) return;
@@ -725,11 +731,40 @@ public final class MainActivity extends Activity {
         return card;
     }
 
-    private void swipeClip(Vault.Entry entry, int direction) {
-        String current = board.columnOf(entry.id());
-        ClipBoard.Column destination = board.adjacent(current, direction);
-        if (destination == null) deleteClips(Collections.singleton(entry.id()));
-        else moveClip(entry, destination);
+    private void swipeClip(Vault.Entry entry, SwipeClipCard card, int direction) {
+        String source = board.columnOf(entry.id());
+        ClipBoard.Column destination = board.adjacent(source, direction);
+        Set<String> ids = Collections.singleton(entry.id());
+        if (destination == null && entry.sensitive()) {
+            card.reset();
+            authorize(true, "驗證後移到垃圾桶", () -> trashClips(ids, true));
+            return;
+        }
+        card.exit(() -> {
+            if (!canAct()) {
+                card.reset();
+                return;
+            }
+            run(() -> {
+                if (destination == null) vault.trashClips(ids, false);
+                else vault.moveClip(entry.id(), source, destination.id());
+                return snapshot();
+            }, next -> {
+                updateSnapshot(next);
+                if (card.getParent() == results && !clipSelection.active()
+                        && results.getChildCount() == visibleClips().size() + 1) {
+                    results.removeView(card);
+                    cardImages.removeDetached();
+                    linkPreviews.removeDetached();
+                    if (results.getChildCount() == 0) render();
+                    else {
+                        listCount.setText(results.getChildCount() + " 筆");
+                        results.post(this::loadCardPreviews);
+                    }
+                } else render();
+                if (destination == null) showUndo(ids);
+            }, card::reset);
+        });
     }
 
     private void moveClip(Vault.Entry entry, ClipBoard.Column destination) {
@@ -753,13 +788,113 @@ public final class MainActivity extends Activity {
 
     private void deleteClips(Set<String> ids) {
         if (ids.isEmpty()) return;
-        confirmCardDeletion(ids.size(), "所選卡片會從剪輯移除，已插入拼報的內容會保留。",
-                () -> mutate(() -> { vault.deleteClips(ids); return null; }, "已刪除 " + ids.size() + " 張剪輯", () -> {
-                    if (clipSelection.active()) {
-                        clipSelection.exit();
-                        render();
-                    }
-                }), false);
+        boolean secure = entries.stream().anyMatch(entry -> ids.contains(entry.id()) && entry.sensitive());
+        confirm("移到垃圾桶", "將 " + ids.size() + " 張剪輯移到垃圾桶？已插入拼報的內容會保留。",
+                "移到垃圾桶", () -> authorize(secure, "驗證後移到垃圾桶",
+                        () -> trashClips(ids, secure)), secure);
+    }
+
+    private void trashClips(Set<String> ids, boolean verified) {
+        run(() -> {
+            vault.trashClips(ids, verified);
+            return snapshot();
+        }, next -> {
+            clipSelection.exit();
+            applySnapshot(next);
+            showUndo(ids);
+        }, this::render);
+    }
+
+    private void showUndo(Set<String> ids) {
+        dismissUndo();
+        LinearLayout notice = row();
+        undoBar = notice;
+        notice.setBackground(panel(14));
+        TextView message = text("已將 " + ids.size() + " 張剪輯移到垃圾桶", 14, ink, false);
+        message.setPadding(dp(12), 0, 0, 0);
+        notice.addView(message, new LinearLayout.LayoutParams(0, -2, 1));
+        notice.addView(toolbarControl("復原", "復原移到垃圾桶", () -> {
+            if (!canAct()) return;
+            dismissUndo();
+            restoreClips(ids, () -> {});
+        }));
+        root.addView(notice, root.getChildCount() - 1, margins(-1, -2, 0, 0));
+        notice.postDelayed(() -> {
+            if (undoBar == notice) dismissUndo();
+        }, 5000);
+    }
+
+    private void dismissUndo() {
+        if (undoBar == null) return;
+        root.removeView(undoBar);
+        undoBar = null;
+    }
+
+    private void clipMenu() {
+        if (!canAct()) return;
+        show(new AlertDialog.Builder(this).setTitle("剪輯更多")
+                .setItems(new String[]{"垃圾桶", "隱私設定"}, (dialog, which) -> {
+                    if (which == 0) openTrash();
+                    else settings();
+                })
+                .setNegativeButton("關閉", null));
+    }
+
+    private void openTrash() {
+        dismissUndo();
+        runForeground(vault::trashed, this::showTrash);
+    }
+
+    private void showTrash(List<Vault.Trashed> items) {
+        LinearLayout body = dialogBody();
+        if (items.isEmpty()) body.addView(text("垃圾桶目前是空的。", 15, muted, false));
+        for (Vault.Trashed item : items) {
+            Vault.Entry entry = item.entry();
+            Set<String> ids = Collections.singleton(entry.id());
+            LinearLayout card = column();
+            card.setBackground(panel(14));
+            card.setPadding(dp(12), dp(8), dp(12), dp(4));
+            card.addView(text(entry.displayTitle(), 15, ink, true));
+            if (!entry.sensitive() && !entry.attachment() && !entry.content().isBlank()) {
+                TextView excerpt = text(entry.content(), 14, muted, false);
+                excerpt.setMaxLines(2);
+                excerpt.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                card.addView(excerpt);
+            }
+            LinearLayout actions = row();
+            boolean secure = entry.sensitive();
+            actions.addView(toolbarControl("還原", "還原剪輯", () -> authorize(secure, "驗證後還原私密剪輯",
+                    () -> restoreClips(ids, this::openTrash))));
+            actions.addView(toolbarControl("永久刪除", "永久刪除剪輯",
+                    () -> confirmPurge(ids, secure)));
+            card.addView(actions);
+            body.addView(card, margins(-1, -2, 0, 8));
+        }
+        AlertDialog.Builder trash = new AlertDialog.Builder(this).setTitle("垃圾桶")
+                .setView(dialogScroll(body)).setNegativeButton("關閉", null);
+        if (!items.isEmpty()) {
+            Set<String> ids = new java.util.LinkedHashSet<>();
+            for (Vault.Trashed item : items) ids.add(item.entry().id());
+            boolean secure = items.stream().anyMatch(item -> item.entry().sensitive());
+            trash.setNeutralButton("清空垃圾桶", (dialog, which) -> confirmPurge(ids, secure));
+        }
+        show(trash);
+    }
+
+    private void restoreClips(Set<String> ids, Runnable done) {
+        mutate(() -> {
+            vault.restoreClips(ids);
+            return null;
+        }, "已還原剪輯", done);
+    }
+
+    private void confirmPurge(Set<String> ids, boolean secure) {
+        confirm("永久刪除剪輯", "永久刪除這 " + ids.size() + " 張剪輯？刪除後無法還原。",
+                "永久刪除", () -> authorize(secure, "驗證後永久刪除私密剪輯",
+                        () -> mutate(() -> {
+                            vault.purgeClips(ids, secure);
+                            return null;
+                        }, "已永久刪除剪輯", this::openTrash)), secure);
     }
 
     private Button pinAction(Vault.Entry entry) {
@@ -799,12 +934,16 @@ public final class MainActivity extends Activity {
     }
 
     private void applySnapshot(Snapshot snapshot) {
+        updateSnapshot(snapshot);
+        render();
+    }
+
+    private void updateSnapshot(Snapshot snapshot) {
         entries = snapshot.entries();
         retentionDays = snapshot.days();
         board = snapshot.board();
         loadFailed = false;
         loaded = true;
-        render();
     }
     private record Capture(String text, Uri uri, String mime, boolean sensitive, boolean fromSelection,
                            boolean allowGeneralCopy, Article.Copied article) {
@@ -1227,7 +1366,7 @@ public final class MainActivity extends Activity {
 
     private void entryOptions(Vault.Entry entry, android.widget.FrameLayout linkSlot) {
         if (busy) return;
-        ArrayList<String> options = new ArrayList<>(Arrays.asList("標題與標籤", "刪除"));
+        ArrayList<String> options = new ArrayList<>(Arrays.asList("標題與標籤", "移到垃圾桶"));
         if (board.columns().size() > 1) options.add("移至狀態欄");
         if (entry.canEditUrl()) options.add("編輯網址");
         if (entry.sensitive() && !entry.attachment() && LinkPreviewCards.supports(entry.format())) {
@@ -1236,7 +1375,7 @@ public final class MainActivity extends Activity {
         show(new AlertDialog.Builder(this).setTitle("剪輯選項")
                 .setItems(options.toArray(new String[0]), (d, which) -> {
                     switch (options.get(which)) {
-                        case "刪除" -> deleteClips(Collections.singleton(entry.id()));
+                        case "移到垃圾桶" -> deleteClips(Collections.singleton(entry.id()));
                         case "移至狀態欄" -> pickClipColumn(entry);
                         case "編輯網址" -> authorize(entry, "編輯私密網址", this::editUrl);
                         case "預覽內文連結" -> authorize(entry, "預覽私密內文連結",
@@ -1364,8 +1503,11 @@ public final class MainActivity extends Activity {
                                 preferences.edit().putBoolean("lock", false).apply();
                                 toast("已關閉離開時上鎖。");
                             });
-                    if (which == 2) confirm("刪除所有剪輯", "歷史清單中的文字與附件會移除，包含置頂項目。拼報內的副本會保留。", "全部刪除",
-                            () -> mutate(() -> { vault.clear(); return null; }, "已清除剪存的資料"));
+                    if (which == 2) {
+                        Set<String> ids = new java.util.LinkedHashSet<>();
+                        for (Vault.Entry entry : entries) ids.add(entry.id());
+                        deleteClips(ids);
+                    }
                 })
                 .setNegativeButton("關閉", null));
     }

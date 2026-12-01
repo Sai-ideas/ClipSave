@@ -121,6 +121,10 @@ final class Vault {
             return new Entry(id, mime, content, savedAt, bytes, pinned, starred, true, tag, description, url, format, images);
         }
 
+        Entry restored(long now) {
+            return new Entry(id, mime, content, now, bytes, pinned, starred, sensitive, tag, title, url, format, images);
+        }
+
         JSONObject toJson() throws Exception {
             return new JSONObject()
                     .put("id", id).put("mime", mime).put("content", content)
@@ -171,6 +175,10 @@ final class Vault {
     private ArrayList<Entry> entries;
     private List<Draft> drafts;
     private ClipBoard board;
+    private Map<String, TrashMark> trash;
+
+    private record TrashMark(String column, long removedAt) {}
+    record Trashed(Entry entry, long removedAt) {}
     private Set<String> reading;
     private int retention;
 
@@ -183,6 +191,7 @@ final class Vault {
         load();
         prune();
         ArrayList<Entry> ordered = new ArrayList<>(entries);
+        ordered.removeIf(entry -> trash.containsKey(entry.id()));
         ordered.sort(Comparator.comparing(Entry::pinned).reversed()
                 .thenComparing(Comparator.comparingLong(Entry::savedAt).reversed()));
         return ordered;
@@ -234,7 +243,7 @@ final class Vault {
         int match = -1;
         for (int i = 0; !separate && i < next.size(); i++) {
             Entry old = next.get(i);
-            if (old.attachment() || !old.content().equals(text) || !old.url().equals(url)
+            if (trash.containsKey(old.id()) || old.attachment() || !old.content().equals(text) || !old.url().equals(url)
                     || ((format.explicitCard() || old.format().explicitCard()) && old.format() != format)) continue;
             if (match < 0) match = i;
             if (old.sensitive() == sensitive) {
@@ -280,7 +289,7 @@ final class Vault {
     synchronized Entry entry(String id) throws Exception {
         load();
         for (Entry entry : entries) {
-            if (entry.id().equals(id) && !expired(entry, retention)) return entry;
+            if (entry.id().equals(id) && !trash.containsKey(id) && !expired(entry, retention)) return entry;
         }
         throw new Limit("這筆剪輯已不存在。");
     }
@@ -402,6 +411,66 @@ final class Vault {
         commit(next, retention);
     }
 
+    synchronized List<Trashed> trashed() throws Exception {
+        load();
+        List<Trashed> result = new ArrayList<>();
+        for (Entry entry : entries) {
+            TrashMark mark = trash.get(entry.id());
+            if (mark != null) result.add(new Trashed(entry, mark.removedAt()));
+        }
+        result.sort(Comparator.comparingLong(Trashed::removedAt).reversed());
+        return result;
+    }
+
+    synchronized void trashClips(Set<String> ids, boolean verified) throws Exception {
+        if (ids.isEmpty()) return;
+        load();
+        Map<String, TrashMark> next = new HashMap<>(trash);
+        long now = System.currentTimeMillis();
+        for (String id : ids) {
+            Entry current = entry(id);
+            requireDeletionVerification(current.sensitive(), verified);
+            next.put(id, new TrashMark(board.columnOf(id), now));
+        }
+        commit(unexpired(retention), retention, drafts, board, next);
+    }
+
+    synchronized void purgeClips(Set<String> ids, boolean verified) throws Exception {
+        if (ids.isEmpty()) return;
+        load();
+        for (String id : ids) requireDeletionVerification(trashedEntry(id).sensitive(), verified);
+        deleteClips(ids);
+    }
+
+    synchronized void restoreClips(Set<String> ids) throws Exception {
+        if (ids.isEmpty()) return;
+        load();
+        Map<String, TrashMark> remaining = new HashMap<>(trash);
+        ArrayList<Entry> restored = unexpired(retention);
+        ClipBoard returned = board;
+        long now = System.currentTimeMillis();
+        if (restored.size() - trash.size() + ids.size() > MAX_ENTRIES) throw new Limit("剪輯已達 200 筆，請先移除幾筆。");
+        for (String id : ids) {
+            Entry current = trashedEntry(id);
+            TrashMark mark = remaining.remove(id);
+            String destination = board.index(mark.column()) >= 0 ? mark.column() : board.defaultColumn().id();
+            returned = returned.move(id, destination);
+            restored.set(restored.indexOf(current), current.restored(now));
+        }
+        commit(restored, retention, drafts, returned, remaining);
+    }
+
+    private Entry trashedEntry(String id) throws Limit {
+        if (trash.containsKey(id)) {
+            for (Entry entry : entries) if (entry.id().equals(id)) return entry;
+        }
+        throw new Limit("這筆剪輯已不在垃圾桶。");
+    }
+
+    private static void requireDeletionVerification(boolean sensitive, boolean verified) throws Limit {
+        if (sensitive && !verified) throw new Limit("請先驗證身分再移除私密卡片。");
+    }
+
     synchronized ClipBoard board() throws Exception {
         load();
         return board;
@@ -422,15 +491,10 @@ final class Vault {
         commit(unexpired(retention), retention, drafts, board.move(clipId, to));
     }
 
-    synchronized void clear() throws Exception {
-        load();
-        commit(new ArrayList<>(), retention);
-    }
-
     synchronized Entry attachment(String id) throws Exception {
         load();
         for (Entry entry : entries) {
-            if (entry.id().equals(id) && entry.attachment() && !expired(entry, retention)) {
+            if (entry.id().equals(id) && entry.attachment() && !trash.containsKey(id) && !expired(entry, retention)) {
                 return entry;
             }
         }
@@ -484,6 +548,18 @@ final class Vault {
         return draft(current.id());
     }
 
+    synchronized Draft removeDraftBlocks(Draft expected, Set<String> ids, boolean verified) throws Exception {
+        Draft current = draft(expected.id());
+        if (!current.equals(expected)) throw new Limit("拼報已有變更，請重新開啟。");
+        requireDeletionVerification(current.manualLock(), verified);
+        for (Draft.Block block : current.blocks()) {
+            if (ids.contains(block.id())) requireDeletionVerification(block.sensitive(), verified);
+        }
+        List<Draft.Block> remaining = new ArrayList<>(current.blocks());
+        remaining.removeIf(block -> ids.contains(block.id()));
+        return updateDraft(current, current.withContent(current.title(), remaining));
+    }
+
     synchronized Draft addDraftClips(String draftId, List<String> entryIds, boolean authenticated) throws Exception {
         Draft current = draft(draftId);
         if (entryIds.isEmpty()) return current;
@@ -524,7 +600,7 @@ final class Vault {
         if (!current.equals(original)) throw new Limit("拼報已有變更，請重新開啟。");
         HashMap<String, Entry> sources = new HashMap<>();
         for (Entry source : entries) {
-            if (!source.attachment() && !expired(source, retention)) sources.put(source.id(), source);
+            if (!source.attachment() && !trash.containsKey(source.id()) && !expired(source, retention)) sources.put(source.id(), source);
         }
         Set<String> differences = new HashSet<>();
         for (Draft.Block block : current.blocks()) {
@@ -589,7 +665,7 @@ final class Vault {
     }
 
     private void insert(ArrayList<Entry> next, Entry entry) throws Exception {
-        if (next.size() >= MAX_ENTRIES) throw new Limit("剪輯已達 200 筆，請先刪除幾筆。");
+        if (next.size() - trash.size() >= MAX_ENTRIES) throw new Limit("剪輯已達 200 筆，請先移除幾筆。");
         next.add(entry);
         commit(next, retention);
     }
@@ -601,6 +677,7 @@ final class Vault {
         ArrayList<Draft> loadedDrafts = new ArrayList<>();
         HashSet<String> loadedReading = new HashSet<>();
         ClipBoard loadedBoard = ClipBoard.initial();
+        Map<String, TrashMark> loadedTrash = new HashMap<>();
         int days = 30;
         byte[] encrypted = null;
         try {
@@ -616,6 +693,15 @@ final class Vault {
                 JSONArray data = state.getJSONArray("entries");
                 for (int i = 0; i < data.length(); i++) loaded.add(Entry.fromJson(data.getJSONObject(i)));
                 loadedBoard = ClipBoard.fromJson(state.optJSONObject("clipBoard"));
+                JSONObject trashData = state.optJSONObject("trash");
+                if (trashData != null) {
+                    var ids = trashData.keys();
+                    while (ids.hasNext()) {
+                        String id = ids.next();
+                        JSONObject mark = trashData.getJSONObject(id);
+                        loadedTrash.put(id, new TrashMark(mark.getString("column"), mark.getLong("removedAt")));
+                    }
+                }
                 JSONArray readingData = state.optJSONArray("reading");
                 if (readingData != null) {
                     for (int i = 0; i < readingData.length(); i++) {
@@ -636,12 +722,14 @@ final class Vault {
         drafts = loadedDrafts;
         reading = loadedReading;
         board = loadedBoard.withEntries(loaded);
+        trash = loadedTrash;
         retention = days;
         removeOrphanFiles();
     }
 
     private boolean expired(Entry entry, int days) {
-        return days > 0 && !entry.pinned() && !reading.contains(entry.id()) && entry.savedAt() <= System.currentTimeMillis() - days * DAY;
+        return days > 0 && !trash.containsKey(entry.id()) && !entry.pinned() && !reading.contains(entry.id())
+                && entry.savedAt() <= System.currentTimeMillis() - days * DAY;
     }
 
     private ArrayList<Entry> unexpired(int days) {
@@ -664,13 +752,25 @@ final class Vault {
     }
 
     private void commit(ArrayList<Entry> next, int days, List<Draft> nextDrafts, ClipBoard nextBoard) throws Exception {
+        commit(next, days, nextDrafts, nextBoard, trash);
+    }
+
+    private void commit(ArrayList<Entry> next, int days, List<Draft> nextDrafts, ClipBoard nextBoard,
+                        Map<String, TrashMark> nextTrash) throws Exception {
         ClipBoard savedBoard = nextBoard.withEntries(next);
+        Map<String, TrashMark> keptTrash = new HashMap<>();
+        JSONObject trashData = new JSONObject();
         JSONArray data = new JSONArray();
         JSONArray readingData = new JSONArray();
         HashSet<String> keptReading = new HashSet<>();
         HashSet<String> sensitiveIds = new HashSet<>();
         for (Entry entry : next) {
             data.put(entry.toJson());
+            TrashMark mark = nextTrash.get(entry.id());
+            if (mark != null) {
+                keptTrash.put(entry.id(), mark);
+                trashData.put(entry.id(), new JSONObject().put("column", mark.column()).put("removedAt", mark.removedAt()));
+            }
             if (entry.sensitive()) sensitiveIds.add(entry.id());
             if (reading.contains(entry.id())) {
                 keptReading.add(entry.id());
@@ -685,7 +785,7 @@ final class Vault {
             draftData.put(saved.toJson());
         }
         byte[] plain = new JSONObject().put("entries", data).put("retention", days).put("drafts", draftData).put("reading", readingData)
-                .put("clipBoard", savedBoard.toJson())
+                .put("clipBoard", savedBoard.toJson()).put("trash", trashData)
                 .toString().getBytes(StandardCharsets.UTF_8);
         try {
             write(index, encrypt(plain, INDEX_PURPOSE));
@@ -697,6 +797,7 @@ final class Vault {
         reading = keptReading;
         retention = days;
         board = savedBoard;
+        trash = keptTrash;
         removeOrphanFiles();
     }
 

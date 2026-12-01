@@ -60,6 +60,7 @@ public final class PinbaoRegression extends Instrumentation {
             Vault vault = Vault.get(getTargetContext());
             if (managementOnly) {
                 cardManagement(vault, UUID.randomUUID().toString());
+                cardManagementProtection(vault, UUID.randomUUID().toString());
             } else {
                 if (!contentOnly && !linksOnly && !cardsOnly && !markdownMediaOnly && !articleImagesOnly) {
                     checklist();
@@ -101,18 +102,23 @@ public final class PinbaoRegression extends Instrumentation {
         Vault.Entry outside = vault.addText(query + " 其他欄", false, "");
         Vault.Entry keep = vault.addText("保留 " + marker, false, "");
         Draft draft = vault.createDraft("卡片管理 " + marker);
-        vault.addDraftClips(draft.id(), List.of(keep.id(), a.id()), false);
+        Draft imported = vault.addDraftClips(draft.id(), List.of(keep.id(), a.id()), false);
+        vault.updateDraft(imported, imported.group(Set.of(imported.blocks().get(0).id(),
+                imported.blocks().get(1).id()), "管理串聯", 0));
         MainActivity ui = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         try {
             await(() -> onMain(() -> ui.canAct() && named(root(ui), a.content()) != null), "existing cards in the first column");
-            swipeClip(ui, a.content(), -1);
-            await(() -> onMain(() -> dialog(ui) != null), "one-column left swipe asks to delete");
-            onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
-            swipeClip(ui, a.content(), 1);
-            await(() -> onMain(() -> dialog(ui) != null), "one-column right swipe asks to delete");
-            onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
-            check(vault.entry(a.id()) != null, "cancel keeps the card");
+            swipeClip(ui, a.content(), -1, 60);
+            check(vault.entry(a.id()) != null, "a short swipe keeps the card");
+            for (int direction : new int[]{-1, 1}) {
+                swipeClip(ui, a.content(), direction);
+                await(() -> onMain(() -> action(ui, "復原移到垃圾桶") != null)
+                        && inTrash(vault, a.id()), "one-column swipe moves to trash immediately");
+                onMain(() -> action(ui, "復原移到垃圾桶").performClick());
+                await(() -> onMain(() -> ui.canAct() && named(root(ui), a.content()) != null),
+                        "undo restores the original column");
+            }
 
             onMain(() -> action(ui, "管理狀態欄").performClick());
             addColumn(ui, "進行中");
@@ -167,7 +173,7 @@ public final class PinbaoRegression extends Instrumentation {
             runOnMainSync(() -> ((EditText) find(root(ui), view -> view instanceof EditText)).setText(""));
 
             onMain(() -> action(ui, "管理狀態欄").performClick());
-            onMain(() -> choose(dialog(ui).getListView(), "進行中"));
+            onMain(() -> described(dialogRoot(ui), "欄位選項 進行中").performClick());
             onMain(() -> choose(dialog(ui).getListView(), "移除欄位"));
             onMain(() -> choose(dialog(ui).getListView(), "完成"));
             onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
@@ -175,9 +181,18 @@ public final class PinbaoRegression extends Instrumentation {
             onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
             onMain(() -> action(ui, "狀態欄 完成").performClick());
             swipeClip(ui, outside.content(), 1);
-            await(() -> onMain(() -> dialog(ui) != null), "rightmost boundary asks to delete");
+            await(() -> inTrash(vault, outside.id()) && onMain(ui::canAct), "rightmost boundary sends to trash");
+            onMain(() -> action(ui, "剪輯更多").performClick());
+            onMain(() -> choose(dialog(ui).getListView(), "垃圾桶"));
+            await(() -> onMain(() -> dialog(ui) != null && named(dialogRoot(ui), outside.content()) != null),
+                    "trash shows the removed card");
+            onMain(() -> {
+                View card = (View) named(dialogRoot(ui), outside.content()).getParent();
+                return described(card, "還原剪輯").performClick();
+            });
+            await(() -> inColumn(vault, outside.id(), last) && onMain(() -> ui.canAct() && dialog(ui) != null),
+                    "trash restores the original status");
             onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
-            check(inColumn(vault, outside.id(), last), "canceled boundary deletion stays in the last column");
 
             onMain(() -> action(ui, "拼報").performClick());
             await(() -> onMain(() -> ui.canAct() && named(root(ui), draft.title()) != null), "management draft shelf");
@@ -185,8 +200,11 @@ public final class PinbaoRegression extends Instrumentation {
             await(() -> onMain(() -> ui.canAct() && named(root(ui), keep.content()) != null), "management draft opened");
             longPress(clipPoint(ui, keep.content()));
             await(() -> onMain(() -> action(ui, "全選目前結果") != null), "Pinbao shares the selection tools");
-            onMain(() -> action(ui, "全選目前結果").performClick());
-            check(onMain(() -> named(root(ui), "已選 2 張") != null), "Pinbao selects all blocks in the current document");
+            onMain(() -> action(ui, "管理串聯，部分選取，選取整組").performClick());
+            check(onMain(() -> named(root(ui), "已選 2 張") != null), "group selection includes all members");
+            onMain(() -> action(ui, "管理串聯，全選，取消整組選取").performClick());
+            check(onMain(() -> named(root(ui), "已選 0 張") != null), "group deselection clears all members");
+            onMain(() -> action(ui, "管理串聯，未選，選取整組").performClick());
             onMain(() -> action(ui, "刪除選取卡片").performClick());
             onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
             await(() -> onMain(() -> ui.canAct() && action(ui, "退出多選") == null), "Pinbao batch deletion finishes");
@@ -200,6 +218,69 @@ public final class PinbaoRegression extends Instrumentation {
         }
     }
 
+    private void cardManagementProtection(Vault vault, String marker) throws Exception {
+        ClipBoard original = vault.board();
+        ClipBoard configured = original.add("複習 " + marker.substring(0, 8));
+        ClipBoard.Column review = configured.columns().get(1);
+        configured = configured.withDefault(review).sortBy(review, ClipBoard.Sort.ARRIVAL_OLD);
+        vault.updateBoard(original, configured);
+        Vault.Entry first = vault.addText(marker + " public", false, "");
+        SystemClock.sleep(4);
+        Vault.Entry secure = vault.addText(marker + " private", true, "私密標題");
+        Set<String> both = Set.of(first.id(), secure.id());
+        Draft draft = vault.createDraft("私密管理 " + marker);
+        try {
+            ClipBoard board = vault.board();
+            check(board.columnOf(first.id()).equals(review.id()) && board.columnOf(secure.id()).equals(review.id()),
+                    "new clips use the configured default column");
+            String inbox = original.first().id();
+            long created = board.times().get(first.id()).created();
+            vault.moveClip(first.id(), review.id(), inbox);
+            SystemClock.sleep(4);
+            vault.moveClip(first.id(), inbox, review.id());
+            board = vault.board();
+            List<Vault.Entry> sorted = new ArrayList<>(List.of(first, secure));
+            board.sortEntries(sorted, review.id());
+            check(sorted.get(0).equals(secure) && board.times().get(first.id()).created() == created,
+                    "reentry updates arrival order and preserves creation time");
+            board.sortBy(review, ClipBoard.Sort.CREATED_OLD).sortEntries(sorted, review.id());
+            check(sorted.get(0).equals(first), "creation order stays independent of arrival");
+
+            Draft privateDraft = vault.addDraftClips(draft.id(), List.of(first.id(), secure.id()), true);
+            Set<String> blocks = Set.of(privateDraft.blocks().get(0).id(), privateDraft.blocks().get(1).id());
+            try {
+                vault.removeDraftBlocks(privateDraft, blocks, false);
+                throw new AssertionError("removing a private Pinbao block skipped device verification");
+            } catch (Vault.Limit expected) {}
+            check(vault.draft(draft.id()).equals(privateDraft), "unverified removal preserves all Pinbao blocks");
+
+            try {
+                vault.trashClips(both, false);
+                throw new AssertionError("trashing private cards skipped device verification");
+            } catch (Vault.Limit expected) {}
+            check(inColumn(vault, first.id(), review.id()) && inColumn(vault, secure.id(), review.id()),
+                    "unverified removal leaves the entire batch active");
+            vault.trashClips(both, true);
+            try {
+                vault.purgeClips(both, false);
+                throw new AssertionError("purging private cards skipped device verification");
+            } catch (Vault.Limit expected) {}
+            check(inTrash(vault, secure.id()) && inTrash(vault, first.id()), "unverified purge leaves the batch in trash");
+            vault.purgeClips(Set.of(secure.id()), true);
+            check(!inTrash(vault, secure.id()) && vault.draft(draft.id()).equals(privateDraft),
+                    "purge keeps existing Pinbao blocks");
+
+            board = vault.board();
+            vault.updateBoard(board, board.remove(board.defaultColumn(), board.first()));
+            vault.restoreClips(Set.of(first.id()));
+            check(inColumn(vault, first.id(), inbox), "restoring after column removal uses the current default");
+        } finally {
+            vault.deleteDraft(vault.draft(draft.id()));
+            vault.deleteClips(both);
+            vault.updateBoard(vault.board(), original);
+        }
+    }
+
     private void addColumn(MainActivity ui, String name) {
         await(() -> onMain(() -> dialog(ui) != null && ui.canAct()
                 && dialog(ui).getButton(AlertDialog.BUTTON_NEUTRAL) != null), "status editor ready");
@@ -208,13 +289,22 @@ public final class PinbaoRegression extends Instrumentation {
             editInput(ui).setText(name);
             dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
         });
-        await(() -> onMain(() -> ui.canAct() && dialog(ui) != null && dialog(ui).getListView() != null
+        await(() -> onMain(() -> ui.canAct() && dialog(ui) != null && described(dialogRoot(ui), "欄位選項 " + name) != null
                 && action(ui, "狀態欄 " + name) != null), "new status is available");
     }
 
     private static boolean inColumn(Vault vault, String clip, String column) {
         try {
-            return column.equals(vault.board().columnOf(vault.entry(clip).id()));
+            return vault.list().stream().anyMatch(entry -> entry.id().equals(clip))
+                    && column.equals(vault.board().columnOf(clip));
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    private static boolean inTrash(Vault vault, String clip) {
+        try {
+            return vault.trashed().stream().anyMatch(item -> item.entry().id().equals(clip));
         } catch (Exception failure) {
             throw new AssertionError(failure);
         }
@@ -227,11 +317,15 @@ public final class PinbaoRegression extends Instrumentation {
     }
 
     private void swipeClip(MainActivity ui, String content, int direction) {
+        swipeClip(ui, content, direction, 150);
+    }
+
+    private void swipeClip(MainActivity ui, String content, int direction, int distanceDp) {
         await(() -> onMain(ui::hasWindowFocus), "clip screen ready for a swipe");
         Point from = clipPoint(ui, content);
         long down = SystemClock.uptimeMillis();
         dragEvent(down, MotionEvent.ACTION_DOWN, from);
-        float distance = ui.dp(108) * direction;
+        float distance = ui.dp(distanceDp) * direction;
         for (int index = 1; index <= 6; index++) {
             dragEvent(down, MotionEvent.ACTION_MOVE, new Point(from.x() + distance * index / 6, from.y()));
             SystemClock.sleep(16);
