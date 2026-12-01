@@ -170,6 +170,7 @@ final class Vault {
     private SecretKey key;
     private ArrayList<Entry> entries;
     private List<Draft> drafts;
+    private ClipBoard board;
     private Set<String> reading;
     private int retention;
 
@@ -390,10 +391,35 @@ final class Vault {
     }
 
     synchronized void delete(String id) throws Exception {
+        deleteClips(Collections.singleton(id));
+    }
+
+    synchronized void deleteClips(Set<String> ids) throws Exception {
+        if (ids.isEmpty()) return;
         load();
         ArrayList<Entry> next = unexpired(retention);
-        next.removeIf(entry -> entry.id().equals(id));
+        next.removeIf(entry -> ids.contains(entry.id()));
         commit(next, retention);
+    }
+
+    synchronized ClipBoard board() throws Exception {
+        load();
+        return board;
+    }
+
+    synchronized void updateBoard(ClipBoard expected, ClipBoard changed) throws Exception {
+        load();
+        if (!board.equals(expected)) throw new Limit("狀態欄已有變更，請重新開啟。");
+        commit(unexpired(retention), retention, drafts, changed);
+    }
+
+    synchronized void moveClip(String clipId, String from, String to) throws Exception {
+        entry(clipId);
+        if (!board.columnOf(clipId).equals(from) || board.index(to) < 0) {
+            throw new Limit("卡片或狀態欄已變更，請重試。");
+        }
+        if (from.equals(to)) return;
+        commit(unexpired(retention), retention, drafts, board.move(clipId, to));
     }
 
     synchronized void clear() throws Exception {
@@ -574,6 +600,7 @@ final class Vault {
         ArrayList<Entry> loaded = new ArrayList<>();
         ArrayList<Draft> loadedDrafts = new ArrayList<>();
         HashSet<String> loadedReading = new HashSet<>();
+        ClipBoard loadedBoard = ClipBoard.initial();
         int days = 30;
         byte[] encrypted = null;
         try {
@@ -588,6 +615,7 @@ final class Vault {
                 days = state.getInt("retention");
                 JSONArray data = state.getJSONArray("entries");
                 for (int i = 0; i < data.length(); i++) loaded.add(Entry.fromJson(data.getJSONObject(i)));
+                loadedBoard = ClipBoard.fromJson(state.optJSONObject("clipBoard"));
                 JSONArray readingData = state.optJSONArray("reading");
                 if (readingData != null) {
                     for (int i = 0; i < readingData.length(); i++) {
@@ -607,6 +635,7 @@ final class Vault {
         entries = loaded;
         drafts = loadedDrafts;
         reading = loadedReading;
+        board = loadedBoard.withEntries(loaded);
         retention = days;
         removeOrphanFiles();
     }
@@ -631,6 +660,11 @@ final class Vault {
     }
 
     private void commit(ArrayList<Entry> next, int days, List<Draft> nextDrafts) throws Exception {
+        commit(next, days, nextDrafts, board);
+    }
+
+    private void commit(ArrayList<Entry> next, int days, List<Draft> nextDrafts, ClipBoard nextBoard) throws Exception {
+        ClipBoard savedBoard = nextBoard.withEntries(next);
         JSONArray data = new JSONArray();
         JSONArray readingData = new JSONArray();
         HashSet<String> keptReading = new HashSet<>();
@@ -651,6 +685,7 @@ final class Vault {
             draftData.put(saved.toJson());
         }
         byte[] plain = new JSONObject().put("entries", data).put("retention", days).put("drafts", draftData).put("reading", readingData)
+                .put("clipBoard", savedBoard.toJson())
                 .toString().getBytes(StandardCharsets.UTF_8);
         try {
             write(index, encrypt(plain, INDEX_PURPOSE));
@@ -661,6 +696,7 @@ final class Vault {
         drafts = protectedDrafts;
         reading = keptReading;
         retention = days;
+        board = savedBoard;
         removeOrphanFiles();
     }
 

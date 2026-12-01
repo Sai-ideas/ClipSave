@@ -41,6 +41,7 @@ public final class PinbaoRegression extends Instrumentation {
     private boolean cardsOnly;
     private boolean markdownMediaOnly;
     private boolean articleImagesOnly;
+    private boolean managementOnly;
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
@@ -49,6 +50,7 @@ public final class PinbaoRegression extends Instrumentation {
         cardsOnly = arguments != null && "cards".equals(arguments.getString("scope"));
         markdownMediaOnly = arguments != null && "markdown-media".equals(arguments.getString("scope"));
         articleImagesOnly = arguments != null && "article-images".equals(arguments.getString("scope"));
+        managementOnly = arguments != null && "management".equals(arguments.getString("scope"));
         start();
     }
 
@@ -56,24 +58,28 @@ public final class PinbaoRegression extends Instrumentation {
         Bundle report = new Bundle();
         try {
             Vault vault = Vault.get(getTargetContext());
-            if (!contentOnly && !linksOnly && !cardsOnly && !markdownMediaOnly && !articleImagesOnly) {
-                checklist();
-                arrangement();
-                privacy(vault, UUID.randomUUID().toString());
-                sourceUpdates(vault, UUID.randomUUID().toString());
-                reorder(vault, UUID.randomUUID().toString());
-                workspace(vault, UUID.randomUUID().toString());
+            if (managementOnly) {
+                cardManagement(vault, UUID.randomUUID().toString());
+            } else {
+                if (!contentOnly && !linksOnly && !cardsOnly && !markdownMediaOnly && !articleImagesOnly) {
+                    checklist();
+                    arrangement();
+                    privacy(vault, UUID.randomUUID().toString());
+                    sourceUpdates(vault, UUID.randomUUID().toString());
+                    reorder(vault, UUID.randomUUID().toString());
+                    workspace(vault, UUID.randomUUID().toString());
+                }
+                if (!articleImagesOnly) {
+                    if (!linksOnly && !cardsOnly && !markdownMediaOnly) contentEditing(vault, UUID.randomUUID().toString());
+                    if (!cardsOnly && !markdownMediaOnly) linkPreviews(vault, UUID.randomUUID().toString());
+                    if (!linksOnly && !markdownMediaOnly) sharedCards(vault, UUID.randomUUID().toString());
+                    if (!linksOnly && !cardsOnly) markdownMedia(vault, UUID.randomUUID().toString());
+                }
+                if (!linksOnly && !cardsOnly && !markdownMediaOnly) articleImages(vault, UUID.randomUUID().toString());
             }
-            if (!articleImagesOnly) {
-                if (!linksOnly && !cardsOnly && !markdownMediaOnly) contentEditing(vault, UUID.randomUUID().toString());
-                if (!cardsOnly && !markdownMediaOnly) linkPreviews(vault, UUID.randomUUID().toString());
-                if (!linksOnly && !markdownMediaOnly) sharedCards(vault, UUID.randomUUID().toString());
-                if (!linksOnly && !cardsOnly) markdownMedia(vault, UUID.randomUUID().toString());
-            }
-            if (!linksOnly && !cardsOnly && !markdownMediaOnly) articleImages(vault, UUID.randomUUID().toString());
             var config = getTargetContext().getResources().getConfiguration();
             int dpi = getTargetContext().getResources().getDisplayMetrics().densityDpi;
-            String suite = articleImagesOnly ? "article image round trip" : markdownMediaOnly ? "Markdown media"
+            String suite = managementOnly ? "card management" : articleImagesOnly ? "article image round trip" : markdownMediaOnly ? "Markdown media"
                     : cardsOnly ? "shared cards" : linksOnly ? "URL and video preview"
                     : (contentOnly ? "" : "Pinbao, ") + "content editing, previews, and shared cards";
             report.putString("stream", "PASS " + suite + " at " + config.screenWidthDp
@@ -83,6 +89,145 @@ public final class PinbaoRegression extends Instrumentation {
             report.putString("stream", android.util.Log.getStackTraceString(error));
             finish(Activity.RESULT_CANCELED, report);
         }
+    }
+
+    private void cardManagement(Vault vault, String marker) throws Exception {
+        ClipBoard original = vault.board();
+        check(original.columns().size() == 1, "management fixture starts in a one-column board");
+        String first = original.first().id();
+        String query = "整理 " + marker;
+        Vault.Entry a = vault.addText(query + " A", false, "");
+        Vault.Entry b = vault.addText(query + " B", false, "");
+        Vault.Entry outside = vault.addText(query + " 其他欄", false, "");
+        Vault.Entry keep = vault.addText("保留 " + marker, false, "");
+        Draft draft = vault.createDraft("卡片管理 " + marker);
+        vault.addDraftClips(draft.id(), List.of(keep.id(), a.id()), false);
+        MainActivity ui = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        try {
+            await(() -> onMain(() -> ui.canAct() && named(root(ui), a.content()) != null), "existing cards in the first column");
+            swipeClip(ui, a.content(), -1);
+            await(() -> onMain(() -> dialog(ui) != null), "one-column left swipe asks to delete");
+            onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            swipeClip(ui, a.content(), 1);
+            await(() -> onMain(() -> dialog(ui) != null), "one-column right swipe asks to delete");
+            onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            check(vault.entry(a.id()) != null, "cancel keeps the card");
+
+            onMain(() -> action(ui, "管理狀態欄").performClick());
+            addColumn(ui, "進行中");
+            addColumn(ui, "完成");
+            onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            ClipBoard board = vault.board();
+            String middle = board.columns().get(1).id();
+            String last = board.columns().get(2).id();
+            check(ClipBoard.fromJson(board.toJson()).equals(board), "column order and assignments survive JSON round trip");
+            check(board.reorder(board.columns().get(1), -1).columnOf(a.id()).equals(first),
+                    "reordering keeps existing card assignments");
+            swipeClip(ui, a.content(), 1);
+            await(() -> inColumn(vault, a.id(), middle) && onMain(ui::canAct), "right swipe moves to the adjacent column");
+            check(onMain(() -> named(root(ui), a.content()) == null), "move stays in the original column view");
+            onMain(() -> action(ui, "狀態欄 進行中").performClick());
+            swipeClip(ui, a.content(), -1);
+            await(() -> inColumn(vault, a.id(), first) && onMain(ui::canAct), "left swipe moves to the preceding column");
+            onMain(() -> action(ui, "狀態欄 " + original.first().name()).performClick());
+            swipeClip(ui, outside.content(), 1);
+            await(() -> inColumn(vault, outside.id(), middle) && onMain(ui::canAct), "another card moves outside the result set");
+
+            runOnMainSync(() -> ((EditText) find(root(ui), view -> view instanceof EditText)).setText(query));
+            longPress(clipPoint(ui, a.content()));
+            await(() -> onMain(() -> action(ui, "全選目前結果") != null), "clip long press enters selection");
+            onMain(() -> action(ui, "全選目前結果").performClick());
+            check(onMain(() -> named(root(ui), "已選 2 張") != null), "select all only selects the filtered current column");
+            swipeClip(ui, a.content(), 1);
+            check(inColumn(vault, a.id(), first) && onMain(() -> dialog(ui) == null), "selection suppresses swipes");
+            onMain(() -> action(ui, "取消全選").performClick());
+            check(onMain(() -> named(root(ui), "已選 0 張") != null && !action(ui, "刪除選取卡片").isEnabled()),
+                    "clear all keeps selection mode with deletion disabled");
+            onMain(() -> action(ui, "全選目前結果").performClick());
+            onMain(() -> action(ui, "刪除選取卡片").performClick());
+            await(() -> onMain(() -> dialog(ui) != null), "bulk deletion asks for confirmation");
+            onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            check(onMain(() -> named(root(ui), "已選 2 張") != null), "cancel preserves selection");
+            onMain(() -> action(ui, "刪除選取卡片").performClick());
+            onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+            await(() -> onMain(() -> ui.canAct() && action(ui, "退出多選") == null), "confirmed deletion exits selection mode");
+            check(vault.list().stream().noneMatch(entry -> entry.id().equals(a.id()) || entry.id().equals(b.id()))
+                    && inColumn(vault, outside.id(), middle) && vault.entry(keep.id()) != null,
+                    "deletion keeps excluded cards and cards in other columns");
+            runOnMainSync(() -> ((EditText) find(root(ui), view -> view instanceof EditText)).setText(""));
+
+            onMain(() -> action(ui, "管理狀態欄").performClick());
+            onMain(() -> choose(dialog(ui).getListView(), "進行中"));
+            onMain(() -> choose(dialog(ui).getListView(), "移除欄位"));
+            onMain(() -> choose(dialog(ui).getListView(), "完成"));
+            onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+            await(() -> inColumn(vault, outside.id(), last) && onMain(ui::canAct), "removing the column moves its cards");
+            onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            onMain(() -> action(ui, "狀態欄 完成").performClick());
+            swipeClip(ui, outside.content(), 1);
+            await(() -> onMain(() -> dialog(ui) != null), "rightmost boundary asks to delete");
+            onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            check(inColumn(vault, outside.id(), last), "canceled boundary deletion stays in the last column");
+
+            onMain(() -> action(ui, "拼報").performClick());
+            await(() -> onMain(() -> ui.canAct() && named(root(ui), draft.title()) != null), "management draft shelf");
+            onMain(() -> button((View) named(root(ui), draft.title()).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> ui.canAct() && named(root(ui), keep.content()) != null), "management draft opened");
+            longPress(clipPoint(ui, keep.content()));
+            await(() -> onMain(() -> action(ui, "全選目前結果") != null), "Pinbao shares the selection tools");
+            onMain(() -> action(ui, "全選目前結果").performClick());
+            check(onMain(() -> named(root(ui), "已選 2 張") != null), "Pinbao selects all blocks in the current document");
+            onMain(() -> action(ui, "刪除選取卡片").performClick());
+            onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+            await(() -> onMain(() -> ui.canAct() && action(ui, "退出多選") == null), "Pinbao batch deletion finishes");
+            check(vault.draft(draft.id()).blocks().isEmpty() && vault.entry(keep.id()) != null,
+                    "Pinbao deletes draft blocks and keeps the source clip");
+        } finally {
+            runOnMainSync(ui::finish);
+            vault.deleteDraft(vault.draft(draft.id()));
+            vault.deleteClips(Set.of(a.id(), b.id(), outside.id(), keep.id()));
+            vault.updateBoard(vault.board(), original);
+        }
+    }
+
+    private void addColumn(MainActivity ui, String name) {
+        await(() -> onMain(() -> dialog(ui) != null && ui.canAct()
+                && dialog(ui).getButton(AlertDialog.BUTTON_NEUTRAL) != null), "status editor ready");
+        onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_NEUTRAL).performClick());
+        runOnMainSync(() -> {
+            editInput(ui).setText(name);
+            dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        });
+        await(() -> onMain(() -> ui.canAct() && dialog(ui) != null && dialog(ui).getListView() != null
+                && action(ui, "狀態欄 " + name) != null), "new status is available");
+    }
+
+    private static boolean inColumn(Vault vault, String clip, String column) {
+        try {
+            return column.equals(vault.board().columnOf(vault.entry(clip).id()));
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    private Point clipPoint(MainActivity ui, String content) {
+        View view = onMain(() -> named(root(ui), content));
+        runOnMainSync(() -> view.requestRectangleOnScreen(new android.graphics.Rect(0, 0, view.getWidth(), view.getHeight()), true));
+        return onMain(() -> center(view));
+    }
+
+    private void swipeClip(MainActivity ui, String content, int direction) {
+        await(() -> onMain(ui::hasWindowFocus), "clip screen ready for a swipe");
+        Point from = clipPoint(ui, content);
+        long down = SystemClock.uptimeMillis();
+        dragEvent(down, MotionEvent.ACTION_DOWN, from);
+        float distance = ui.dp(108) * direction;
+        for (int index = 1; index <= 6; index++) {
+            dragEvent(down, MotionEvent.ACTION_MOVE, new Point(from.x() + distance * index / 6, from.y()));
+            SystemClock.sleep(16);
+        }
+        dragEvent(down, MotionEvent.ACTION_UP, new Point(from.x() + distance, from.y()));
     }
 
     private void articleImages(Vault vault, String marker) throws Exception {

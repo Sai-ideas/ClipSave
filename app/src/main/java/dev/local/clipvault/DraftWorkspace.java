@@ -55,7 +55,7 @@ final class DraftWorkspace {
     private Export export;
     private LinearLayout page;
     private LinearLayout editorBar;
-    private final Set<String> selectedIds = new LinkedHashSet<>();
+    private final CardSelection selection = new CardSelection();
     private boolean reading;
     private Map<String, Bitmap> cardImages = Collections.emptyMap();
     private Set<String> sourceDifferences = Collections.emptySet();
@@ -99,9 +99,9 @@ final class DraftWorkspace {
 
     boolean goBack() {
         if (!active) return false;
-        if (current != null && !selectedIds.isEmpty()) {
+        if (current != null && selection.active()) {
             if (activity.canAct()) {
-                selectedIds.clear();
+                selection.exit();
                 renderDraft(current);
             }
         } else if (current != null) openShelf();
@@ -392,11 +392,12 @@ final class DraftWorkspace {
         identityLayout.setMarginStart(activity.dp(8));
         header.addView(identity, identityLayout);
         Button options = activity.toolbarControl("設定", "拼報設定", () -> editorOptions(draft));
+        options.setEnabled(!selection.active());
         header.addView(options);
         editorBar.addView(header);
 
         LinearLayout actions = activity.row();
-        if (selectedIds.isEmpty()) {
+        if (!selection.active()) {
             activity.addToolbarAction(actions, "插入", "插入剪輯", 1, () -> pickClip(draft));
             activity.addToolbarAction(actions, "新增", "新增區塊", 1, () -> chooseBlockKind(draft));
             String label = reading ? "詳細" : "精簡";
@@ -408,18 +409,12 @@ final class DraftWorkspace {
             activity.addToolbarAction(actions, "複製", "複製全文", 1, () -> copy(draft));
             activity.addToolbarAction(actions, "匯出", "匯出 ZIP", 1, () -> export(draft));
         } else {
-            TextView count = activity.text("已選 " + selectedIds.size() + " 張", 14, ink, true);
-            count.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-            actions.addView(count, new LinearLayout.LayoutParams(0, -2, 1.2f));
-            activity.addToolbarAction(actions, "取消", "退出多選", 1, () -> {
-                selectedIds.clear();
-                renderDraft(draft);
-            });
-            Button group = activity.addToolbarAction(actions, "串聯", "串聯選取卡片", 1, () -> createGroup(draft));
-            group.setEnabled(draft.canGroup(selectedIds));
-            if (!group.isEnabled()) group.setAlpha(0.5f);
-            Button delete = activity.addToolbarAction(actions, "刪除", "刪除選取卡片", 1, () -> deleteSelected(draft));
-            delete.setTextColor(danger);
+            Button group = activity.toolbarControl("串聯", "串聯選取卡片", () -> createGroup(draft));
+            group.setEnabled(draft.canGroup(selection.snapshot()));
+            List<String> available = new ArrayList<>();
+            for (Draft.Block block : draft.blocks()) available.add(block.id());
+            actions = activity.selectionToolbar(selection, available, () -> renderDraft(draft),
+                    () -> deleteSelected(draft), group);
         }
         editorBar.addView(actions);
     }
@@ -452,7 +447,7 @@ final class DraftWorkspace {
         reading = false;
         cardImages = Collections.emptyMap();
         sourceDifferences = Collections.emptySet();
-        selectedIds.clear();
+        selection.exit();
     }
 
     private void renderCards(Draft draft, ScrollView scroll) {
@@ -480,7 +475,7 @@ final class DraftWorkspace {
         container.setBackground(GroupColors.frame(activity, group.color()));
         container.setPadding(activity.dp(8), activity.dp(6), activity.dp(8), activity.dp(8));
 
-        boolean editing = !reading && selectedIds.isEmpty();
+        boolean editing = !reading && !selection.active();
         Runnable toggleFold = () -> saveDraft(draft, draft.toggleGroup(group));
         if (!reading) {
             LinearLayout header = activity.row();
@@ -493,10 +488,17 @@ final class DraftWorkspace {
                 header.addView(activity.toolbarControl("選項", "串聯選項 " + group.title(), () -> groupOptions(draft, group)));
             }
             container.addView(header);
-        } else if (group.collapsed()) {
+        } else if (group.collapsed() && !selection.active()) {
             container.addView(activity.toolbarControl("▸ 展開串聯", "展開串聯 " + group.title(), toggleFold));
         }
-        if (group.collapsed()) return container;
+        if (group.collapsed()) {
+            if (selection.active()) {
+                int selected = 0;
+                for (String id : group.members()) if (selection.contains(id)) selected++;
+                container.addView(activity.text("已選 " + selected + "／" + group.members().size() + " 張", 13, accent, true));
+            }
+            return container;
+        }
 
         LinearLayout items = activity.column();
         items.setPadding(0, 0, 0, activity.dp(BLOCK_SPACING));
@@ -516,14 +518,14 @@ final class DraftWorkspace {
 
     private void toggleSelected(Draft draft, String id) {
         if (!activity.canAct()) return;
-        if (!selectedIds.add(id)) selectedIds.remove(id);
+        selection.toggle(id);
         renderDraft(draft);
     }
 
     private void deleteSelected(Draft draft) {
-        Set<String> selected = new LinkedHashSet<>(selectedIds);
-        activity.confirm("刪除 " + selected.size() + " 張卡片", "所選卡片會從這份拼報移除，來源剪輯會保留。",
-                "刪除", () -> {
+        Set<String> selected = selection.snapshot();
+        if (selected.isEmpty()) return;
+        activity.confirmCardDeletion(selected.size(), "所選卡片會從這份拼報移除，來源剪輯會保留。", () -> {
                     ArrayList<Draft.Block> remaining = new ArrayList<>(draft.blocks());
                     remaining.removeIf(block -> selected.contains(block.id()));
                     saveSelectionChange(draft, draft.withContent(draft.title(), remaining));
@@ -531,7 +533,7 @@ final class DraftWorkspace {
     }
 
     private void createGroup(Draft draft) {
-        Set<String> selected = new LinkedHashSet<>(selectedIds);
+        Set<String> selected = selection.snapshot();
         if (!draft.canGroup(selected)) return;
         editText("建立串聯", "串聯標題", "串聯", Draft.MAX_TITLE, false,
                 title -> saveSelectionChange(draft, draft.group(selected, title, 0)));
@@ -539,7 +541,7 @@ final class DraftWorkspace {
 
     private void saveSelectionChange(Draft original, Draft changed) {
         activity.runForeground(() -> editorData(vault.updateDraft(original, changed), null), stored -> {
-            selectedIds.clear();
+            selection.exit();
             renderDraft(stored);
         });
     }
@@ -562,9 +564,9 @@ final class DraftWorkspace {
     private LinearLayout blockCard(Draft draft, int index, DraftReorder reorder, Runnable order) {
         Draft.Block block = draft.blocks().get(index);
         LinearLayout item = panel();
-        boolean selecting = !selectedIds.isEmpty();
+        boolean selecting = selection.active();
         boolean editing = !reading && !selecting;
-        boolean selected = selectedIds.contains(block.id());
+        boolean selected = selection.contains(block.id());
         item.setSelected(selected);
         Runnable toggleFold = () -> saveDraft(draft, draft.toggleBlock(index));
 
@@ -572,7 +574,7 @@ final class DraftWorkspace {
         java.net.URI standalone = kind == Draft.Block.Kind.TEXT || kind == Draft.Block.Kind.WEB
                 ? Article.standaloneWebLink(block.content(), block.format()) : null;
         Button fold = null;
-        if (!reading) {
+        if (!reading || selecting) {
             String type = block.image() ? "圖片" : block.listStyle() != null ? "清單" : kind.label;
             if (block.format() == TextFormat.MARKDOWN_CARD) type = "Markdown";
             if (standalone != null) type = Article.webCardLabel(standalone);
@@ -613,13 +615,11 @@ final class DraftWorkspace {
 
         LinearLayout body = activity.column();
         body.setMinimumHeight(activity.dp(24));
-        if (!reading) {
-            body.setOnLongClickListener(view -> {
-                toggleSelected(draft, block.id());
-                return true;
-            });
-            if (selecting) body.setOnClickListener(view -> toggleSelected(draft, block.id()));
-        }
+        body.setOnLongClickListener(view -> {
+            toggleSelected(draft, block.id());
+            return true;
+        });
+        if (selecting) body.setOnClickListener(view -> toggleSelected(draft, block.id()));
 
         View content = block.listStyle() == null ? previewBlock(draft, block, cardImages)
                 : ListCards.preview(activity, block.listItems(), block.listStyle(), block.expanded(), editing,
@@ -647,7 +647,7 @@ final class DraftWorkspace {
                 activity.linkPreviews.bind(slot, block.content(), block.format());
             }
         }
-        if (kind != Draft.Block.Kind.DIVIDER && (reading || editing)) {
+        if (kind != Draft.Block.Kind.DIVIDER && !selecting) {
             bindFoldAction(body, content, block, fold, toggleFold);
         }
         return item;
@@ -968,9 +968,9 @@ final class DraftWorkspace {
         Bitmap image = images.get(block.sourceId());
         if (image == null) return activity.text(block.content(), 16, ink, false);
         ImageView view = CardImages.view(activity, "拼報圖片", image);
-        if (selectedIds.isEmpty()) view.setOnClickListener(ignored ->
+        if (!selection.active()) view.setOnClickListener(ignored ->
                 activity.openImageViewer(draft.sensitive(), () -> activity.decodeViewImage(vault.draftImage(draft, block))));
-        if (!reading) view.setOnLongClickListener(ignored -> {
+        if (!selection.active()) view.setOnLongClickListener(ignored -> {
             toggleSelected(draft, block.id());
             return true;
         });
