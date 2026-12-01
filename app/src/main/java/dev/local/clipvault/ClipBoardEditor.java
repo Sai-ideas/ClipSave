@@ -45,7 +45,7 @@ final class ClipBoardEditor {
             actions.add(() -> pickReplacement(column));
         }
         activity.show(new AlertDialog.Builder(activity).setTitle(column.name())
-                .setItems(labels.toArray(String[]::new), (dialog, which) -> actions.get(which).run())
+                .setItems(labels.toArray(new String[0]), (dialog, which) -> actions.get(which).run())
                 .setNegativeButton("返回", (dialog, which) -> show()));
     }
 

@@ -122,10 +122,19 @@ public final class PinbaoRegression extends Instrumentation {
             String middle = board.columns().get(1).id();
             String last = board.columns().get(2).id();
             check(ClipBoard.fromJson(board.toJson()).equals(board), "column order and assignments survive JSON round trip");
+            ClipBoard full = board.add("欄位四").add("欄位五");
+            try {
+                full.add("欄位六");
+                throw new AssertionError("a sixth column was accepted");
+            } catch (Vault.Limit expected) {}
             check(board.reorder(board.columns().get(1), -1).columnOf(a.id()).equals(first),
                     "reordering keeps existing card assignments");
             swipeClip(ui, a.content(), 1);
             await(() -> inColumn(vault, a.id(), middle) && onMain(ui::canAct), "right swipe moves to the adjacent column");
+            var constructor = Vault.class.getDeclaredConstructor(android.content.Context.class);
+            constructor.setAccessible(true);
+            Vault reopened = constructor.newInstance(getTargetContext());
+            check(inColumn(reopened, a.id(), middle), "an independent vault reads the moved card from encrypted storage");
             check(onMain(() -> named(root(ui), a.content()) == null), "move stays in the original column view");
             onMain(() -> action(ui, "狀態欄 進行中").performClick());
             swipeClip(ui, a.content(), -1);
