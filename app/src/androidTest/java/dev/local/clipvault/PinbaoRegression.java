@@ -185,6 +185,7 @@ public final class PinbaoRegression extends Instrumentation {
             await(() -> onMain(() -> action(screen, "退出多選") != null && action(screen, "退出多選").getWidth() > 0),
                     "long pressing list text enters selection");
             check(onMain(() -> editorHeader(screen, title).equals(originalHeader)), "selection keeps header and content bounds");
+            check(onMain(() -> !action(screen, "與來源不同").isEnabled()), "the source menu is inactive during multi-select");
             onMain(() -> action(screen, "選取卡片").performClick());
             check(onMain(() -> named(root(screen), "已選 2 張") != null), "unselected status selects a card");
             onMain(() -> action(screen, "取消選取卡片").performClick());

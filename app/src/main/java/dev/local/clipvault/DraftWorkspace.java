@@ -722,10 +722,12 @@ final class DraftWorkspace {
         }
 
         if (sourceDifferences.contains(block.id())) {
-            TextView hint = selecting ? activity.text("與來源不同", 12, accent, true)
-                    : activity.toolbarControl("與來源不同", "與來源不同", () -> showSourceOptions(draft, index));
+            Button hint = activity.toolbarControl("與來源不同", "與來源不同",
+                    () -> showSourceOptions(draft, index));
+            hint.setEnabled(!selecting);
             hint.setTextSize(12);
             hint.setTextColor(accent);
+            if (selecting) hint.setAlpha(.6f);
             Drawable icon = activity.getDrawable(R.drawable.ic_source_difference).mutate();
             int size = activity.dp(16);
             icon.setBounds(0, 0, size, size);
