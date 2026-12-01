@@ -1715,7 +1715,7 @@ public final class PinbaoRegression extends Instrumentation {
             MainActivity screen = activity;
             await(() -> onMain(() -> screen.canAct() && named(root(screen), original) != null), "clip actions");
             check(onMain(() -> clipAction(screen, original, "開啟").isEnabled()
-                    && !clipAction(screen, image.content(), "開啟").isEnabled()
+                    && !described(root(screen).findViewWithTag(image.id()), "開啟").isEnabled()
                     && clipAction(screen, original, "編輯") == null), "consistent card controls");
             onMain(() -> clipAction(screen, original, "置頂").performClick());
             await(() -> onMain(() -> screen.canAct() && clipAction(screen, original, "置頂").isSelected()),
@@ -1724,7 +1724,7 @@ public final class PinbaoRegression extends Instrumentation {
             check(onMain(() -> action(screen, "新增文字") != null
                     && button(root(screen), "PDF") == null && button(root(screen), "收藏") == null
                     && button(root(screen), "待讀") == null), "only current filters and actions are visible");
-            onMain(() -> clipAction(screen, image.content(), "更多").performClick());
+            onMain(() -> described(root(screen).findViewWithTag(image.id()), "更多").performClick());
             onMain(() -> choose(dialog(screen).getListView(), "編輯網址"));
             String imageUrl = "https://example.net/image/" + marker;
             runOnMainSync(() -> {
@@ -1732,7 +1732,7 @@ public final class PinbaoRegression extends Instrumentation {
                 dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
             });
             await(() -> onMain(() -> screen.canAct() && dialog(screen) == null
-                    && clipAction(screen, image.content(), "開啟").isEnabled()), "image has primary URL");
+                    && described(root(screen).findViewWithTag(image.id()), "開啟").isEnabled()), "image has primary URL");
             check(vault.entry(image.id()).url().equals(imageUrl), "image URL persisted");
             inspectClipImage(screen, image);
 
