@@ -11,7 +11,6 @@ import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BiConsumer;
-import java.util.function.Consumer;
 
 final class ListCards {
     private ListCards() {}
@@ -50,42 +49,76 @@ final class ListCards {
     }
 
     static LinearLayout preview(MainActivity activity, List<Checklist.Item> items, Checklist.Style style,
-                                boolean expanded, boolean editing, Runnable longPress,
+                                boolean expanded, Runnable edit, Runnable tap, Runnable longPress,
                                 BiConsumer<String, Runnable> save) {
         LinearLayout list = activity.column();
+        boolean tasks = style == Checklist.Style.TASKS;
+        int completed = 0;
+        for (Checklist.Item item : items) if (item.checked()) completed++;
+        int savedCount = completed;
+        TextView progress = tasks ? activity.text(progressLabel(savedCount, items.size()), 13,
+                activity.getColor(R.color.vault_secondary_text), false) : null;
+        if (progress != null) {
+            progress.setMaxLines(1);
+            progress.setEllipsize(TextUtils.TruncateAt.END);
+            list.addView(progress, activity.margins(-1, -2, 0, 4));
+        }
         int count = expanded ? items.size() : Math.min(3, items.size());
         for (int index = 0; index < count; index++) {
             Checklist.Item item = items.get(index);
             int position = index;
-            TextView row;
-            if (style == Checklist.Style.TASKS) {
-                CheckBox check = activity.checkbox(item.text(), item.checked());
-                check.setClickable(editing);
-                check.setFocusable(editing);
-                if (editing) check.setOnClickListener(view -> {
-                    if (!activity.canAct()) {
-                        check.setChecked(item.checked());
-                        return;
-                    }
-                    ArrayList<Checklist.Item> changed = new ArrayList<>(items);
-                    changed.set(position, new Checklist.Item(item.text(), check.isChecked()));
-                    save.accept(Checklist.render(changed, true), () -> check.setChecked(item.checked()));
-                });
-                row = check;
-            } else {
-                String marker = style == Checklist.Style.ORDERED ? (index + 1) + ". " : "• ";
-                row = activity.text(marker + item.text(), 16, activity.getColor(R.color.vault_text), false);
-            }
-            if (editing && longPress != null) row.setOnLongClickListener(view -> {
-                longPress.run();
-                return true;
-            });
+            String marker = tasks ? "" : style == Checklist.Style.ORDERED ? (index + 1) + ". " : "• ";
+            TextView label = activity.text(marker + item.text(), 16, activity.getColor(R.color.vault_text), false);
+            label.setGravity(android.view.Gravity.CENTER_VERTICAL);
             if (!expanded) {
-                row.setMaxLines(1);
-                row.setEllipsize(TextUtils.TruncateAt.END);
+                label.setMaxLines(1);
+                label.setEllipsize(TextUtils.TruncateAt.END);
             }
+            LinearLayout row = activity.row();
+            if (edit != null || tap != null) label.setMinimumHeight(activity.dp(48));
+            if (tasks) {
+                CheckBox check = activity.checkbox("", item.checked());
+                check.setContentDescription(item.text());
+                check.setPadding(0, 0, 0, 0);
+                if (edit != null) {
+                    check.setOnClickListener(view -> {
+                        if (!activity.canAct()) {
+                            check.setChecked(item.checked());
+                            return;
+                        }
+                        ArrayList<Checklist.Item> changed = new ArrayList<>(items);
+                        boolean checked = check.isChecked();
+                        changed.set(position, new Checklist.Item(item.text(), checked));
+                        progress.setText(progressLabel(savedCount + (checked ? 1 : -1), items.size()));
+                        save.accept(Checklist.render(changed, true), () -> {
+                            check.setChecked(item.checked());
+                            progress.setText(progressLabel(savedCount, items.size()));
+                        });
+                    });
+                    bindGestures(check, null, longPress);
+                } else {
+                    check.setClickable(false);
+                    check.setFocusable(false);
+                    check.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                }
+                row.addView(check, new LinearLayout.LayoutParams(activity.dp(48), -2));
+            }
+            row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+            bindGestures(label, edit != null ? edit : tap, longPress);
             list.addView(row, new LinearLayout.LayoutParams(-1, -2));
         }
         return list;
+    }
+
+    private static String progressLabel(int completed, int total) {
+        return "已完成 " + completed + "／" + total;
+    }
+
+    private static void bindGestures(View view, Runnable click, Runnable longPress) {
+        if (click != null) view.setOnClickListener(ignored -> click.run());
+        if (longPress != null) view.setOnLongClickListener(ignored -> {
+            longPress.run();
+            return true;
+        });
     }
 }

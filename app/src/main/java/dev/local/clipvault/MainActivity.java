@@ -653,37 +653,33 @@ public final class MainActivity extends Activity {
         }
         card.addView(heading);
 
-        TextView content = text(entry.sensitive() ? "內容已隱藏" : entry.content(), 17,
-                entry.sensitive() ? muted : ink, !entry.sensitive());
-        if (entry.sensitive()) content.setContentDescription("私密剪輯，查看需要驗證");
-        content.setMinHeight(dp(48));
-        content.setGravity(Gravity.CENTER_VERTICAL);
-        content.setBackground(buttonBackground(Color.TRANSPARENT, 10));
-        content.setFocusable(true);
-        content.setOnClickListener(view -> { if (selecting) toggle.run(); else preview(entry); });
-        content.setOnLongClickListener(view -> { toggle.run(); return true; });
-        content.setMaxLines(3);
-        content.setEllipsize(TextUtils.TruncateAt.END);
-        card.addView(content, margins(-1, -2, 10, 9));
-        card.swipeThrough(content);
         Checklist.Style style = entry.format().listStyle();
         if (!entry.sensitive() && style != null) {
-            card.removeView(content);
-            var items = Checklist.items(entry.content());
-            View list = ListCards.preview(this, items, style, false, !selecting, selecting ? null : toggle,
+            View list = ListCards.preview(this, Checklist.items(entry.content()), style, false,
+                    selecting ? null : () -> editList(entry), selecting ? toggle : null, toggle,
                     (changed, failure) -> changeList(entry, changed, style, failure));
             card.addView(list, margins(-1, -2, 8, 4));
             card.swipeThrough(list);
-            if (!selecting) card.addView(button("編輯清單", surfaceSoft, accent, () -> editList(entry)),
-                    margins(-2, -2, 0, 8));
-        }
-
-        if (!entry.sensitive() && entry.mime().startsWith("image/")) {
+        } else if (!entry.sensitive() && entry.image()) {
             ImageView thumbnail = cardImages.bind(entry);
             thumbnail.setOnClickListener(view -> { if (selecting) toggle.run(); else preview(entry); });
             thumbnail.setOnLongClickListener(view -> { toggle.run(); return true; });
-            card.addView(thumbnail, margins(-1, dp(128), 0, 8));
+            card.addView(thumbnail, margins(-1, dp(128), 8, 8));
             card.swipeThrough(thumbnail);
+        } else {
+            TextView content = text(entry.sensitive() ? "內容已隱藏" : entry.content(), 17,
+                    entry.sensitive() ? muted : ink, !entry.sensitive());
+            if (entry.sensitive()) content.setContentDescription("私密剪輯，查看需要驗證");
+            content.setMinHeight(dp(48));
+            content.setGravity(Gravity.CENTER_VERTICAL);
+            content.setBackground(buttonBackground(Color.TRANSPARENT, 10));
+            content.setFocusable(true);
+            content.setOnClickListener(view -> { if (selecting) toggle.run(); else preview(entry); });
+            content.setOnLongClickListener(view -> { toggle.run(); return true; });
+            content.setMaxLines(3);
+            content.setEllipsize(TextUtils.TruncateAt.END);
+            card.addView(content, margins(-1, -2, 10, 9));
+            card.swipeThrough(content);
         }
 
         if (selecting) return card;

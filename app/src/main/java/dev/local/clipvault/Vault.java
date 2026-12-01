@@ -89,9 +89,11 @@ final class Vault {
 
         boolean attachment() { return !mime.equals("text/plain"); }
 
+        boolean image() { return mime.startsWith("image/"); }
+
         String type() {
             if (mime.equals("application/pdf")) return "PDF";
-            if (mime.startsWith("image/")) return "圖片";
+            if (image()) return "圖片";
             if (format.listStyle() != null) return "清單";
             URI destination = Article.standaloneWebLink(content, format);
             if (destination != null) return Article.webCardLabel(destination);
@@ -111,6 +113,7 @@ final class Vault {
         String displayTitle(String type) {
             if (!title.isEmpty()) return title;
             if (sensitive) return "****";
+            if (image() && !content.isBlank()) return content;
             return type.equals("PDF") ? "附件" : type;
         }
 
