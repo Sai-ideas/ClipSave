@@ -247,8 +247,10 @@ public final class PinbaoRegression extends Instrumentation {
         sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);
         await(() -> onMain(() -> dialogField(ui, "overlay") != null), "Back asks before discarding the order");
         onMain(() -> dialogField(ui, "overlay").getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+        chooseColumnOption(ui, "完成", "重新命名");
+        editColumnName(ui, "會取消");
         onMain(() -> editor.getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
-        check(vault.board().equals(original), "Cancel discards the local order");
+        check(vault.board().equals(original), "Cancel discards local settings and order");
 
         onMain(() -> action(ui, "管理狀態欄").performClick());
         dragColumn(ui, first, "進行中");
@@ -299,7 +301,11 @@ public final class PinbaoRegression extends Instrumentation {
             onMain(() -> clipAction(ui, source.content(), "複製").performClick());
             onMain(() -> action(ui, "狀態欄 進行中").performClick());
             runOnMainSync(() -> ((EditText) find(root(ui), view -> view instanceof EditText)).setText("hide target"));
-            for (int attempt = 0; attempt < 2; attempt++) {
+            for (int attempt = 0; attempt < 3; attempt++) {
+                if (attempt == 1) {
+                    onMain(() -> clipAction(ui, source.content(), "複製").performClick());
+                    onMain(() -> button(root(ui), "圖片").performClick());
+                }
                 captureFromClipboard(ui);
                 await(() -> onMain(() -> {
                     View card = root(ui).findViewWithTag(source.id());
