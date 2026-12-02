@@ -615,7 +615,8 @@ public final class MainActivity extends Activity {
     }
 
     private LinearLayout card(Vault.Entry entry) {
-        SwipeClipCard card = new SwipeClipCard(this, () -> canAct() && !clipSelection.active(),
+        SwipeClipCard card = new SwipeClipCard(this,
+                () -> canAct() && !clipSelection.active() && !localMedia.hasControls(entry.id()),
                 direction -> {
                     ClipBoard.Column target = board.adjacent(board.columnOf(entry.id()), direction);
                     return target == null ? "移到垃圾桶" : "移至 " + target.name();

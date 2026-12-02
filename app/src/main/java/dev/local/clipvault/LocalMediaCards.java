@@ -100,8 +100,12 @@ final class LocalMediaCards {
         if (active != null && !active.slot.getGlobalVisibleRect(new Rect())) stop();
     }
 
+    boolean hasControls(String clipId) {
+        return active != null && active.entry.id().equals(clipId);
+    }
+
     void stop(String clipId) {
-        if (active != null && active.entry.id().equals(clipId)) stop();
+        if (hasControls(clipId)) stop();
     }
 
     boolean stop() {

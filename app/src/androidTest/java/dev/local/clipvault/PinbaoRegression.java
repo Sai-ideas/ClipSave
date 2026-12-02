@@ -240,6 +240,10 @@ public final class PinbaoRegression extends Instrumentation {
             await(() -> onMain(() -> action(ui, "暫停播放") != null), "MP3 starts inline");
             onMain(() -> action(ui, "暫停播放").performClick());
             check(onMain(() -> action(ui, "繼續播放") != null), "pause exposes resume");
+            dragMediaProgress(ui);
+            await(() -> onMain(() -> action(ui, "播放進度") instanceof android.widget.SeekBar seek
+                    && seek.getProgress() >= seek.getMax() / 2 && action(ui, "繼續播放") != null),
+                    "dragging the seek bar advances playback without swiping the card");
             onMain(() -> action(ui, "繼續播放").performClick());
             playLocal(ui, video.id(), "播放本機影片");
             await(() -> onMain(() -> {
@@ -275,6 +279,25 @@ public final class PinbaoRegression extends Instrumentation {
             if (!fixtures.isEmpty()) vault.deleteClips(Set.copyOf(fixtures));
             resolver.delete(audioFile, null, null);
         }
+    }
+
+    private void dragMediaProgress(MainActivity ui) throws Exception {
+        runOnMainSync(() -> {
+            View seek = action(ui, "播放進度");
+            seek.requestRectangleOnScreen(new android.graphics.Rect(0, 0, seek.getWidth(), seek.getHeight()), true);
+        });
+        await(() -> onMain(() -> action(ui, "播放進度").getGlobalVisibleRect(new android.graphics.Rect())),
+                "seek bar is visible");
+        Point[] points = onMain(() -> {
+            View seek = action(ui, "播放進度");
+            Point middle = center(seek);
+            float move = seek.getWidth() * .28f;
+            return new Point[]{new Point(middle.x() - move, middle.y()), new Point(middle.x() + move, middle.y())};
+        });
+        long down = SystemClock.uptimeMillis();
+        dragEvent(down, MotionEvent.ACTION_DOWN, points[0]);
+        dragEvent(down, MotionEvent.ACTION_MOVE, points[1]);
+        dragEvent(down, MotionEvent.ACTION_UP, points[1]);
     }
 
     private static byte[] readBytes(java.io.InputStream input) throws java.io.IOException {
