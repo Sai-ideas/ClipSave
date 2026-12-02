@@ -12,6 +12,7 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
@@ -37,11 +38,13 @@ final class Vault {
     static final int MAX_LINK = 20_000;
     static final int MAX_CLIP_TITLE = 80;
     static final int MAX_ATTACHMENT = 16 * 1024 * 1024;
+    static final int MAX_AV_ATTACHMENT = 100 * 1024 * 1024;
     private static final int MAX_ENTRIES = 200;
     static final int MAX_TRASH_ENTRIES = 200;
     private static final int MAX_DRAFTS = 30;
     private static final int MAX_DRAFT_TEXT = 500_000;
-    private static final long MAX_MEDIA_TOTAL = 96L * 1024 * 1024;
+    private static final long MAX_IMAGE_TOTAL = 96L * 1024 * 1024;
+    private static final long MAX_AV_TOTAL = 512L * 1024 * 1024;
     private static final String KEY_ALIAS = "clipvault.v1";
     private static final String INDEX_PURPOSE = "index.v1";
     private static final long DAY = 86_400_000L;
@@ -91,9 +94,14 @@ final class Vault {
 
         boolean image() { return mime.startsWith("image/"); }
 
+        boolean media() { return audio() || mime.startsWith("video/"); }
+
+        boolean audio() { return mime.startsWith("audio/"); }
+
         String type() {
             if (mime.equals("application/pdf")) return "PDF";
             if (image()) return "圖片";
+            if (media()) return audio() ? "音訊" : "影片";
             if (format.listStyle() != null) return "清單";
             URI destination = Article.standaloneWebLink(content, format);
             if (destination != null) return Article.webCardLabel(destination);
@@ -113,7 +121,7 @@ final class Vault {
         String displayTitle(String type) {
             if (!title.isEmpty()) return title;
             if (sensitive) return "****";
-            if (image() && !content.isBlank()) return content;
+            if ((image() || media()) && !content.isBlank()) return content;
             return type.equals("PDF") ? "附件" : type;
         }
 
@@ -399,7 +407,7 @@ final class Vault {
         load();
         if (capture) {
             for (Entry existing : entries) {
-                if (!captureCandidate(existing, sensitive) || !existing.attachment()
+                if (!captureCandidate(existing, sensitive) || !existing.attachment() || existing.media()
                         || existing.bytes() != data.length || !file(existing.id()).exists()) continue;
                 byte[] stored = attachmentData(existing.id());
                 try {
@@ -411,8 +419,9 @@ final class Vault {
         }
         prune();
         ArrayList<Entry> next = new ArrayList<>(entries);
-        long used = storedAttachments(next, drafts).values().stream().mapToLong(Integer::longValue).sum();
-        if (used + data.length > MAX_MEDIA_TOTAL) throw new Limit("附件空間已滿（96 MiB）。");
+        long used = storedAttachments(next, drafts).values().stream().mapToLong(Integer::longValue).sum()
+                - mediaBytes();
+        if (used + data.length > MAX_IMAGE_TOTAL) throw new Limit("圖片及既有附件空間已滿（96 MiB）。");
         Entry entry = new Entry(UUID.randomUUID().toString(), mime, name, System.currentTimeMillis(),
                 data.length, false, false, sensitive, "", sensitive ? normalizeTitle(description) : "", "", TextFormat.PLAIN);
         File encrypted = file(entry.id());
@@ -424,6 +433,56 @@ final class Vault {
             throw error;
         }
         return new CaptureResult(entry, false);
+    }
+
+    synchronized CaptureResult saveMedia(String mime, String name, InputStream input, boolean sensitive,
+                                         String description, String column, boolean capture) throws Exception {
+        if (!supportsMedia(mime)) throw new Limit("請選擇支援的音訊或影片檔案。");
+        load();
+        prune();
+        String id = UUID.randomUUID().toString();
+        File encrypted = file(id);
+        boolean stored = false;
+        try {
+            SecretKey mediaKey = key();
+            int size = EncryptedMedia.write(encrypted, input, mediaKey, id, MAX_AV_ATTACHMENT);
+            if (capture) {
+                try (EncryptedMedia.Reader incoming = new EncryptedMedia.Reader(encrypted, mediaKey, id, size)) {
+                    for (Entry candidate : entries) {
+                        if (!captureCandidate(candidate, sensitive) || !candidate.media()
+                                || candidate.bytes() != size || !file(candidate.id()).exists()) continue;
+                        try (EncryptedMedia.Reader original = mediaReader(candidate)) {
+                            if (EncryptedMedia.same(original, incoming)) return new CaptureResult(candidate, true);
+                        }
+                    }
+                }
+            }
+            if (mediaBytes() + size > MAX_AV_TOTAL) throw new Limit("影音附件空間已滿（512 MiB，含垃圾桶）。");
+            try (EncryptedMedia.Reader incoming = new EncryptedMedia.Reader(encrypted, mediaKey, id, size)) {
+                EncryptedMedia.inspect(incoming, mime.startsWith("video/"));
+            }
+            Entry entry = new Entry(id, mime, name, System.currentTimeMillis(), size, false, false,
+                    sensitive, "", sensitive ? normalizeTitle(description) : "", "", TextFormat.PLAIN);
+            insert(new ArrayList<>(entries), entry, column);
+            stored = true;
+            return new CaptureResult(entry, false);
+        } finally {
+            if (!stored) encrypted.delete();
+        }
+    }
+
+    private long mediaBytes() {
+        return entries.stream().filter(Entry::media).mapToLong(Entry::bytes).sum();
+    }
+
+    synchronized EncryptedMedia.Reader mediaReader(String id) throws Exception {
+        Entry entry = attachment(id);
+        if (!entry.media()) throw new IOException("Media unavailable");
+        return mediaReader(entry);
+    }
+
+    private EncryptedMedia.Reader mediaReader(Entry entry) throws Exception {
+        return new EncryptedMedia.Reader(file(entry.id()), key(), entry.id(), entry.bytes());
     }
 
     synchronized void updateDetails(String id, String tag, String title) throws Exception {
@@ -566,7 +625,7 @@ final class Vault {
     }
 
     synchronized byte[] attachmentData(String id) throws Exception {
-        attachment(id);
+        if (attachment(id).media()) throw new IOException("Use the streaming media reader");
         return decrypt(new AtomicFile(file(id)).readFully(), id);
     }
 
@@ -731,6 +790,14 @@ final class Vault {
 
     static boolean supportsAttachment(String mime) {
         return mime != null && mime.matches("image/[a-z0-9.+_-]+");
+    }
+
+    static boolean supportsMedia(String mime) {
+        return mime != null && mime.matches("(?:audio|video)/[a-z0-9.+_-]+");
+    }
+
+    static boolean supportsImport(String mime) {
+        return supportsAttachment(mime) || supportsMedia(mime);
     }
 
     private void insert(ArrayList<Entry> next, Entry entry, String column) throws Exception {

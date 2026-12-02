@@ -14,8 +14,8 @@ android {
         applicationId 'dev.local.clipvault'
         minSdk 29
         targetSdk 35
-        versionCode 31
-        versionName '0.11.2'
+        versionCode 32
+        versionName '0.12.0'
         testInstrumentationRunner 'dev.local.clipvault.PinbaoRegression'
     }
 

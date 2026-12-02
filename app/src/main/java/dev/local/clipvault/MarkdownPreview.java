@@ -87,6 +87,7 @@ final class MarkdownPreview extends WebView {
         super(activity);
         this.activity = activity;
         media = new MarkdownMedia(activity, this);
+        activity.localMedia.stop();
         activity.linkPreviews.stopPlaying();
         activity.markdownPreview = this;
         setBackgroundColor(Color.TRANSPARENT);

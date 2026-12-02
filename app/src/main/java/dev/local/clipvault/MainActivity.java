@@ -72,7 +72,7 @@ public final class MainActivity extends Activity {
     private static final int ENABLE_LOCK = 12;
     private static final String SENSITIVE = "android.content.extra.IS_SENSITIVE";
     private static final String VERIFIED_COPY = "dev.local.clipvault.VERIFIED_COPY";
-    private static final String[] FILTERS = {"全部", "文字", "連結", "圖片", "清單", "私密"};
+    private static final String[] FILTERS = {"全部", "文字", "連結", "附件", "清單", "私密"};
     private static final int[] RETENTION = {7, 30, 90, 0};
     private static final String[] RETENTION_NAMES = {"7 天", "30 天", "90 天", "永久保留"};
     private static final ExecutorService WORK = Executors.newSingleThreadExecutor();
@@ -92,6 +92,7 @@ public final class MainActivity extends Activity {
     private LinearLayout root;
     private LinearLayout results;
     final LinkPreviewCards linkPreviews = new LinkPreviewCards(this);
+    LocalMediaCards localMedia;
     private final CardImages cardImages = new CardImages(this);
     MarkdownPreview markdownPreview;
     private TextView listTitle;
@@ -148,6 +149,7 @@ public final class MainActivity extends Activity {
         }
         vault = Vault.get(this);
         workspace = new DraftWorkspace(this, vault);
+        localMedia = new LocalMediaCards(this);
         clipboard = getSystemService(ClipboardManager.class);
         preferences = getSharedPreferences("privacy", MODE_PRIVATE);
         locked = preferences.getBoolean("lock", false);
@@ -180,6 +182,7 @@ public final class MainActivity extends Activity {
         resumed = false;
         if (markdownPreview != null) markdownPreview.pauseMedia();
         foregroundVersion++;
+        localMedia.stop();
         linkPreviews.background();
         cardImages.reset();
         if (privateDialog) dismissDialog();
@@ -258,7 +261,7 @@ public final class MainActivity extends Activity {
             render();
             return;
         }
-        if (linkPreviews.goBack()) return;
+        if (localMedia.stop() || linkPreviews.goBack()) return;
         if (!workspace.goBack()) super.onBackPressed();
     }
 
@@ -279,7 +282,7 @@ public final class MainActivity extends Activity {
         LinearLayout actions = row();
         addToolbarAction(actions, "收錄", "儲存目前剪貼簿", 1, this::captureClipboard);
         addToolbarAction(actions, "新增", "新增文字", 1, this::addText);
-        addToolbarAction(actions, "匯入", "匯入圖片", 1, this::pickFile);
+        addToolbarAction(actions, "附件", "匯入附件", 1, this::pickFile);
         toolbar.addView(actions);
 
         EditText input = new EditText(this);
@@ -317,6 +320,7 @@ public final class MainActivity extends Activity {
                 filter = selected;
                 render();
             });
+            chip.setContentDescription("篩選 " + FILTERS[i]);
             chip.setSingleLine(true);
             chip.setPadding(dp(6), 0, dp(6), 0);
             chipWidth = Math.max(chipWidth, (int) Math.ceil(chip.getPaint().measureText(FILTERS[i])) + dp(12));
@@ -476,6 +480,7 @@ public final class MainActivity extends Activity {
     private void startScreen() {
         dismissUndo();
         dismissDialog();
+        localMedia.stop();
         linkPreviews.background();
         linkPreviews.clearCards();
         cardImages.reset();
@@ -509,6 +514,7 @@ public final class MainActivity extends Activity {
             chip.setSelected(i == filter);
         }
         listTitle.setText(FILTERS[filter]);
+        localMedia.stop();
         linkPreviews.clearCards();
         cardImages.reset();
         results.removeAllViews();
@@ -589,6 +595,7 @@ public final class MainActivity extends Activity {
     }
 
     private void loadCardPreviews() {
+        localMedia.checkVisibility();
         linkPreviews.loadVisible();
         cardImages.loadVisible();
     }
@@ -600,7 +607,8 @@ public final class MainActivity extends Activity {
         if (entry.sensitive()) return false;
         String type = entry.type();
         return switch (category) {
-            case "連結" -> type.equals("網址") || type.equals("影片");
+            case "附件" -> entry.image() || entry.media();
+            case "連結" -> !entry.attachment() && (type.equals("網址") || type.equals("影片"));
             case "文字" -> type.equals("Markdown");
             default -> category.equals(type);
         };
@@ -626,6 +634,7 @@ public final class MainActivity extends Activity {
         LinearLayout heading = row();
         heading.addView(iconBadge(entry.sensitive() ? R.drawable.ic_lock : switch (type) {
             case "圖片" -> R.drawable.ic_image;
+            case "音訊" -> R.drawable.ic_audio;
             case "清單" -> R.drawable.ic_md_tasks;
             case "網址" -> R.drawable.ic_link;
             case "影片" -> R.drawable.ic_video;
@@ -660,6 +669,11 @@ public final class MainActivity extends Activity {
                     (changed, failure) -> changeList(entry, changed, style, failure));
             card.addView(list, margins(-1, -2, 8, 4));
             card.swipeThrough(list);
+        } else if (!selecting && entry.media()) {
+            LinearLayout player = localMedia.card(entry, () -> preview(entry), toggle);
+            player.setTag("attachment-player");
+            card.addView(player, margins(-1, -2, 8, 8));
+            card.swipeThrough(player);
         } else if (!entry.sensitive() && entry.image()) {
             ImageView thumbnail = cardImages.bind(entry);
             thumbnail.setOnClickListener(view -> { if (selecting) toggle.run(); else preview(entry); });
@@ -667,7 +681,7 @@ public final class MainActivity extends Activity {
             card.addView(thumbnail, margins(-1, dp(128), 8, 8));
             card.swipeThrough(thumbnail);
         } else {
-            TextView content = text(entry.sensitive() ? "內容已隱藏" : entry.content(), 17,
+            TextView content = text(entry.sensitive() ? "內容已隱藏" : entry.media() ? type : entry.content(), 17,
                     entry.sensitive() ? muted : ink, !entry.sensitive());
             if (entry.sensitive()) content.setContentDescription("私密剪輯，查看需要驗證");
             content.setMinHeight(dp(48));
@@ -732,6 +746,7 @@ public final class MainActivity extends Activity {
     }
 
     private void swipeClip(Vault.Entry entry, SwipeClipCard card, int direction) {
+        localMedia.stop(entry.id());
         String source = board.columnOf(entry.id());
         ClipBoard.Column destination = board.adjacent(source, direction);
         Set<String> ids = Collections.singleton(entry.id());
@@ -1014,14 +1029,14 @@ public final class MainActivity extends Activity {
                 String mime = null;
                 for (int i = 0; i < description.getMimeTypeCount(); i++) {
                     String candidate = description.getMimeType(i);
-                    if (Vault.supportsAttachment(candidate)) {
+                    if (Vault.supportsImport(candidate)) {
                         mime = candidate;
                         break;
                     }
                 }
                 offer(new Capture(null, item.getUri(), mime, sensitive, false, allowGeneral, null));
             } else {
-                toast("支援文字、網址與圖片。");
+                toast("支援文字、網址、圖片、音訊及影片。");
             }
         } catch (RuntimeException error) {
             toast("無法讀取目前的剪貼簿。");
@@ -1107,7 +1122,8 @@ public final class MainActivity extends Activity {
         if (busy) return;
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("image/*");
+                .setType("*/*")
+                .putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "audio/*", "video/*"});
         try {
             pendingFileColumn = activeColumn;
             startActivityForResult(picker, PICK_FILE);
@@ -1148,7 +1164,7 @@ public final class MainActivity extends Activity {
                     offer(new Capture(value.toString(), null, null, sensitive, fromSelection, false, null));
                     return;
                 }
-            } else if (Vault.supportsAttachment(mime)) {
+            } else if (Vault.supportsImport(mime)) {
                 Object stream = share.getParcelableExtra(Intent.EXTRA_STREAM);
                 Uri uri = stream instanceof Uri ? (Uri) stream : null;
                 if (uri == null && sharedClip != null && sharedClip.getItemCount() == 1) {
@@ -1162,7 +1178,7 @@ public final class MainActivity extends Activity {
         } catch (RuntimeException ignored) {
             // Malformed share extras are treated as an unsupported import.
         }
-        toast("無法收錄分享內容。支援文字、網址與圖片。");
+        toast("無法收錄分享內容。支援文字、網址、圖片、音訊及影片。");
     }
 
     private void offer(Capture capture) {
@@ -1262,9 +1278,9 @@ public final class MainActivity extends Activity {
         if (!isContent(uri)) throw new Vault.Limit("無法讀取此附件。");
         String mime = getContentResolver().getType(uri);
         if (mime == null || mime.equals("application/octet-stream")) mime = hint;
-        if (!Vault.supportsAttachment(mime)) throw new Vault.Limit("只能收錄圖片附件。");
+        if (!Vault.supportsImport(mime)) throw new Vault.Limit("請選擇圖片、音訊或影片附件。");
 
-        String name = "圖片";
+        String name = Vault.supportsMedia(mime) ? mime.startsWith("audio/") ? "音訊" : "影片" : "圖片";
         try (Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME},
                 null, null, null)) {
             if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) {
@@ -1277,6 +1293,9 @@ public final class MainActivity extends Activity {
         }
         try (InputStream input = getContentResolver().openInputStream(uri)) {
             if (input == null) throw new IOException("Attachment unavailable");
+            if (Vault.supportsMedia(mime)) {
+                return vault.saveMedia(mime, name, input, sensitive, description, column, findDuplicate);
+            }
             byte[] data = readAttachment(input);
             try {
                 return vault.saveAttachment(mime, name, data, sensitive, description, column, findDuplicate);
@@ -1322,10 +1341,18 @@ public final class MainActivity extends Activity {
     }
 
     private void preview(Vault.Entry entry) {
+        localMedia.stop();
         authorize(entry, "查看私密剪輯", this::openPreview);
     }
 
     private void openPreview(Vault.Entry entry) {
+        if (entry.media()) {
+            View card = results == null ? null : results.findViewWithTag(entry.id());
+            if (card != null && card.findViewWithTag("attachment-player") instanceof LinearLayout slot) {
+                localMedia.play(slot, entry, vault);
+            }
+            return;
+        }
         if (!entry.attachment()) {
             if (entry.format().listStyle() != null) editList(entry);
             else if (entry.format() == TextFormat.URL) editUrl(entry);
@@ -1846,6 +1873,7 @@ public final class MainActivity extends Activity {
     }
 
     AlertDialog show(AlertDialog.Builder builder, boolean sensitive, Runnable cleanup) {
+        localMedia.stop();
         dismissDialog();
         AlertDialog shown = builder.create();
         shown.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
