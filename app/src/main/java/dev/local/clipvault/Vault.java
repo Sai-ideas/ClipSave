@@ -89,9 +89,11 @@ final class Vault {
 
         boolean attachment() { return !mime.equals("text/plain"); }
 
+        boolean image() { return mime.startsWith("image/"); }
+
         String type() {
             if (mime.equals("application/pdf")) return "PDF";
-            if (mime.startsWith("image/")) return "圖片";
+            if (image()) return "圖片";
             if (format.listStyle() != null) return "清單";
             URI destination = Article.standaloneWebLink(content, format);
             if (destination != null) return Article.webCardLabel(destination);
@@ -111,6 +113,7 @@ final class Vault {
         String displayTitle(String type) {
             if (!title.isEmpty()) return title;
             if (sensitive) return "****";
+            if (image() && !content.isBlank()) return content;
             return type.equals("PDF") ? "附件" : type;
         }
 
@@ -622,6 +625,11 @@ final class Vault {
     }
 
     synchronized Draft addDraftClips(String draftId, List<String> entryIds, boolean authenticated) throws Exception {
+        return addDraftClips(draftId, entryIds, authenticated, false);
+    }
+
+    synchronized Draft addDraftClips(String draftId, List<String> entryIds, boolean authenticated, boolean atStart)
+            throws Exception {
         Draft current = draft(draftId);
         if (entryIds.isEmpty()) return current;
         if (entryIds.size() > Draft.MAX_BLOCKS - current.blocks().size()) {
@@ -640,7 +648,7 @@ final class Vault {
         if (sensitive && !authenticated) {
             throw new Limit("請先驗證私密內容。");
         }
-        ArrayList<Draft.Block> blocks = new ArrayList<>(current.blocks());
+        ArrayList<Draft.Block> blocks = new ArrayList<>(sources.size());
         for (Entry source : sources) {
             if (source.attachment()) {
                 try {
@@ -651,7 +659,7 @@ final class Vault {
             }
             blocks.add(Draft.Block.fromClip(source));
         }
-        return updateDraft(current, current.withContent(current.title(), blocks));
+        return updateDraft(current, current.withInsertedBlocks(blocks, atStart));
     }
 
     record SourceChange(String content, TextFormat format, boolean requiresVerification) {}

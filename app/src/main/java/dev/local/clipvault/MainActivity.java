@@ -162,7 +162,7 @@ public final class MainActivity extends Activity {
         if (markdownPreview != null) markdownPreview.resumeMedia();
         if (!locked && !workspace.active()) refresh();
         workspace.resumeShelf();
-        if (root != null) root.post(linkPreviews::loadVisible);
+        if (root != null) root.post(workspace::loadVisiblePreviews);
         resumePrivateAction();
         workspace.resumeExport();
     }
@@ -653,37 +653,33 @@ public final class MainActivity extends Activity {
         }
         card.addView(heading);
 
-        TextView content = text(entry.sensitive() ? "內容已隱藏" : entry.content(), 17,
-                entry.sensitive() ? muted : ink, !entry.sensitive());
-        if (entry.sensitive()) content.setContentDescription("私密剪輯，查看需要驗證");
-        content.setMinHeight(dp(48));
-        content.setGravity(Gravity.CENTER_VERTICAL);
-        content.setBackground(buttonBackground(Color.TRANSPARENT, 10));
-        content.setFocusable(true);
-        content.setOnClickListener(view -> { if (selecting) toggle.run(); else preview(entry); });
-        content.setOnLongClickListener(view -> { toggle.run(); return true; });
-        content.setMaxLines(3);
-        content.setEllipsize(TextUtils.TruncateAt.END);
-        card.addView(content, margins(-1, -2, 10, 9));
-        card.swipeThrough(content);
         Checklist.Style style = entry.format().listStyle();
         if (!entry.sensitive() && style != null) {
-            card.removeView(content);
-            var items = Checklist.items(entry.content());
-            View list = ListCards.preview(this, items, style, false, !selecting, selecting ? null : toggle,
+            View list = ListCards.preview(this, Checklist.items(entry.content()), style, false, !selecting,
+                    selecting ? null : () -> editList(entry), selecting ? toggle : null, toggle,
                     (changed, failure) -> changeList(entry, changed, style, failure));
             card.addView(list, margins(-1, -2, 8, 4));
             card.swipeThrough(list);
-            if (!selecting) card.addView(button("編輯清單", surfaceSoft, accent, () -> editList(entry)),
-                    margins(-2, -2, 0, 8));
-        }
-
-        if (!entry.sensitive() && entry.mime().startsWith("image/")) {
+        } else if (!entry.sensitive() && entry.image()) {
             ImageView thumbnail = cardImages.bind(entry);
             thumbnail.setOnClickListener(view -> { if (selecting) toggle.run(); else preview(entry); });
             thumbnail.setOnLongClickListener(view -> { toggle.run(); return true; });
-            card.addView(thumbnail, margins(-1, dp(128), 0, 8));
+            card.addView(thumbnail, margins(-1, dp(128), 8, 8));
             card.swipeThrough(thumbnail);
+        } else {
+            TextView content = text(entry.sensitive() ? "內容已隱藏" : entry.content(), 17,
+                    entry.sensitive() ? muted : ink, !entry.sensitive());
+            if (entry.sensitive()) content.setContentDescription("私密剪輯，查看需要驗證");
+            content.setMinHeight(dp(48));
+            content.setGravity(Gravity.CENTER_VERTICAL);
+            content.setBackground(buttonBackground(Color.TRANSPARENT, 10));
+            content.setFocusable(true);
+            content.setOnClickListener(view -> { if (selecting) toggle.run(); else preview(entry); });
+            content.setOnLongClickListener(view -> { toggle.run(); return true; });
+            content.setMaxLines(3);
+            content.setEllipsize(TextUtils.TruncateAt.END);
+            card.addView(content, margins(-1, -2, 10, 9));
+            card.swipeThrough(content);
         }
 
         if (selecting) return card;
@@ -784,7 +780,7 @@ public final class MainActivity extends Activity {
         for (ClipBoard.Column status : board.columns()) {
             if (!status.id().equals(board.columnOf(entry.id()))) destinations.add(status);
         }
-        show(new AlertDialog.Builder(this).setTitle("移至狀態欄")
+        show(new AlertDialog.Builder(this).setTitle("移至欄位")
                 .setItems(destinations.stream().map(ClipBoard.Column::name).toArray(String[]::new),
                         (dialog, index) -> moveClip(entry, destinations.get(index)))
                 .setNegativeButton("取消", null), entry.sensitive());
@@ -1411,15 +1407,23 @@ public final class MainActivity extends Activity {
     }
 
     private Bitmap decodeImage(byte[] bytes, int limit) throws Vault.Limit {
+        return decodeImage(bytes, limit, limit, (long) limit * limit);
+    }
+
+    Bitmap decodeCardThumbnail(byte[] bytes, int width, int height) throws Vault.Limit {
+        return decodeImage(bytes, width, height, 1_250_000);
+    }
+
+    private Bitmap decodeImage(byte[] bytes, int width, int height, long maxPixels) throws Vault.Limit {
         try {
             return ImageDecoder.decodeBitmap(ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes)),
                     (decoder, info, source) -> {
                         android.util.Size size = info.getSize();
-                        int longest = Math.max(size.getWidth(), size.getHeight());
-                        if (longest > limit) {
-                            float ratio = (float) limit / longest;
-                            decoder.setTargetSize(Math.max(1, Math.round(size.getWidth() * ratio)),
-                                    Math.max(1, Math.round(size.getHeight() * ratio)));
+                        double ratio = Math.min((double) width / size.getWidth(), (double) height / size.getHeight());
+                        ratio = Math.min(ratio, Math.sqrt((double) maxPixels / size.getWidth() / size.getHeight()));
+                        if (ratio < 1) {
+                            decoder.setTargetSize(Math.max(1, (int) (size.getWidth() * ratio)),
+                                    Math.max(1, (int) (size.getHeight() * ratio)));
                         }
                         decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
                     });
@@ -1433,7 +1437,7 @@ public final class MainActivity extends Activity {
     private void entryOptions(Vault.Entry entry, android.widget.FrameLayout linkSlot) {
         if (busy) return;
         ArrayList<String> options = new ArrayList<>(Arrays.asList("標題與標籤", "移到垃圾桶"));
-        if (board.columns().size() > 1) options.add("移至狀態欄");
+        if (board.columns().size() > 1) options.add("移至欄位");
         if (entry.canEditUrl()) options.add("編輯網址");
         if (entry.sensitive() && !entry.attachment() && LinkPreviewCards.supports(entry.format())) {
             options.add("預覽內文連結");
@@ -1442,7 +1446,7 @@ public final class MainActivity extends Activity {
                 .setItems(options.toArray(new String[0]), (d, which) -> {
                     switch (options.get(which)) {
                         case "移到垃圾桶" -> deleteClips(Collections.singleton(entry.id()));
-                        case "移至狀態欄" -> pickClipColumn(entry);
+                        case "移至欄位" -> pickClipColumn(entry);
                         case "編輯網址" -> authorize(entry, "編輯私密網址", this::editUrl);
                         case "預覽內文連結" -> authorize(entry, "預覽私密內文連結",
                                 current -> linkPreviews.revealPrivate(linkSlot, current));
@@ -1908,6 +1912,11 @@ public final class MainActivity extends Activity {
 
     EditText edit(String hint, int limit, boolean multiline) {
         EditText input = new EditText(this);
+        configureEdit(input, hint, limit, multiline);
+        return input;
+    }
+
+    void configureEdit(EditText input, String hint, int limit, boolean multiline) {
         input.setHint(hint);
         input.setTextColor(ink);
         input.setHintTextColor(muted);
@@ -1921,7 +1930,6 @@ public final class MainActivity extends Activity {
             input.setMaxLines(6);
             input.setGravity(Gravity.TOP);
         }
-        return input;
     }
 
     CheckBox checkbox(String label, boolean checked) {

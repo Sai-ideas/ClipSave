@@ -42,6 +42,7 @@ public final class PinbaoRegression extends Instrumentation {
     private boolean markdownMediaOnly;
     private boolean articleImagesOnly;
     private boolean managementOnly;
+    private boolean interfaceOnly;
     private String reportTrashTimings = "";
 
     @Override public void onCreate(Bundle arguments) {
@@ -52,6 +53,7 @@ public final class PinbaoRegression extends Instrumentation {
         markdownMediaOnly = arguments != null && "markdown-media".equals(arguments.getString("scope"));
         articleImagesOnly = arguments != null && "article-images".equals(arguments.getString("scope"));
         managementOnly = arguments != null && "management".equals(arguments.getString("scope"));
+        interfaceOnly = arguments != null && "interface".equals(arguments.getString("scope"));
         start();
     }
 
@@ -59,7 +61,9 @@ public final class PinbaoRegression extends Instrumentation {
         Bundle report = new Bundle();
         try {
             Vault vault = Vault.get(getTargetContext());
-            if (managementOnly) {
+            if (interfaceOnly) {
+                cardInterface(vault, UUID.randomUUID().toString());
+            } else if (managementOnly) {
                 cardManagement(vault, UUID.randomUUID().toString());
                 cardManagementProtection(vault, UUID.randomUUID().toString());
                 trashCapacity();
@@ -82,7 +86,7 @@ public final class PinbaoRegression extends Instrumentation {
             }
             var config = getTargetContext().getResources().getConfiguration();
             int dpi = getTargetContext().getResources().getDisplayMetrics().densityDpi;
-            String suite = managementOnly ? "card management" : articleImagesOnly ? "article image round trip" : markdownMediaOnly ? "Markdown media"
+            String suite = interfaceOnly ? "card interface" : managementOnly ? "card management" : articleImagesOnly ? "article image round trip" : markdownMediaOnly ? "Markdown media"
                     : cardsOnly ? "shared cards" : linksOnly ? "URL and video preview"
                     : (contentOnly ? "" : "Pinbao, ") + "content editing, previews, and shared cards";
             report.putString("stream", "PASS " + suite + " at " + config.screenWidthDp
@@ -92,6 +96,265 @@ public final class PinbaoRegression extends Instrumentation {
             report.putString("stream", android.util.Log.getStackTraceString(error));
             finish(Activity.RESULT_CANCELED, report);
         }
+    }
+
+    private void cardInterface(Vault vault, String marker) throws Exception {
+        var preferences = getTargetContext().getSharedPreferences("pinbao", android.content.Context.MODE_PRIVATE);
+        boolean savedPlacement = preferences.getBoolean("insert_at_start", false);
+        boolean hadPlacement = preferences.contains("insert_at_start");
+        preferences.edit().remove("insert_at_start").commit();
+        ClipBoard original = vault.board();
+        ClipBoard configured = original.add("驗收 " + marker.substring(0, 8));
+        String first = configured.first().id();
+        String second = configured.columns().get(configured.columns().size() - 1).id();
+        vault.updateBoard(original, configured);
+
+        String firstTask = "第一項 " + marker;
+        String fourthTask = "折疊時隱藏這一項";
+        String checklist = "- [x] " + firstTask + "\n- [ ] 第二項\n- [ ] 第三項\n- [x] " + fourthTask;
+        Vault.Entry tasks = vault.addText(checklist, TextFormat.LIST_TASKS, false, "", first);
+
+        byte[] png = android.util.Base64.decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD18AAAAASUVORK5CYII=", 0);
+        var portrait = android.graphics.Bitmap.createBitmap(600, 1200, android.graphics.Bitmap.Config.ARGB_8888);
+        portrait.eraseColor(Color.BLUE);
+        var portraitBytes = new java.io.ByteArrayOutputStream();
+        portrait.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, portraitBytes);
+        portrait.recycle();
+        Vault.Entry image = vault.saveAttachment("image/png", "圖檔-" + marker + ".png",
+                portraitBytes.toByteArray(), false, "", first, false).entry();
+        Vault.Entry titled = vault.saveAttachment("image/png", "原始-" + marker + ".png", png, false, "", second, false).entry();
+        Vault.Entry secret = vault.saveAttachment("image/png", "隱藏-" + marker + ".png", png, true, "", first, false).entry();
+        String custom = "自訂圖片標題";
+        vault.updateDetails(titled.id(), "", custom);
+
+        String title = "版面測試 " + String.join("", java.util.Collections.nCopies(6, "這是一個長標題"));
+        Draft draft = vault.createDraft(title);
+        Draft other = vault.createDraft("另一份 " + marker);
+        Draft.Block list = Draft.Block.text(Draft.Block.Kind.CHECKLIST.mime, checklist, TextFormat.LIST_TASKS);
+        Draft.Block quote = Draft.Block.text(Draft.Block.Kind.QUOTE.mime, "保留的舊引用");
+        Vault.Entry source = vault.addText("來源 " + marker, false, "");
+        Draft.Block sourceBlock = Draft.Block.fromClip(source);
+        vault.updateDraft(draft, draft.withContent(title, List.of(list, quote, sourceBlock)));
+        String updatedSource = source.content() + " 更新";
+        vault.updateText(source.id(), updatedSource, TextFormat.PLAIN);
+        MainActivity screen = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        try {
+            await(() -> onMain(() -> screen.canAct() && named(root(screen), firstTask) != null), "interface home");
+            check(onMain(() -> {
+                View card = root(screen).findViewWithTag(image.id());
+                View privateCard = root(screen).findViewWithTag(secret.id());
+                return labeledCount(card, image.content()) == 1 && described(card, "剪輯圖片縮圖") != null
+                        && named(privateCard, secret.content()) == null && named(privateCard, "****") != null;
+            }), "image filename appears once in the title, and a private filename stays masked");
+            onMain(() -> button(root(screen).findViewWithTag(image.id()), "更多").performClick());
+            onMain(() -> choose(dialog(screen).getListView(), "移至欄位"));
+            check(onMain(() -> named(dialogRoot(screen), "移至欄位") != null), "move picker uses the new column label");
+            onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            check(onMain(() -> named(root(screen), "已完成 2／4") != null && named(root(screen), fourthTask) == null),
+                    "progress includes items hidden by the preview limit");
+            onMain(() -> named(root(screen), firstTask).performClick());
+            check(onMain(() -> dialog(screen) != null && editInput(screen) != null), "tapping task text edits the list");
+            onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            onMain(() -> described(root(screen), firstTask).performClick());
+            await(() -> onMain(() -> screen.canAct() && named(root(screen), "已完成 1／4") != null && dialog(screen) == null),
+                    "checkbox toggles progress without opening the editor");
+            check(!Checklist.items(vault.entry(tasks.id()).content()).get(0).checked(), "checkbox persists the updated state");
+
+            onMain(() -> action(screen, "拼報").performClick());
+            await(() -> onMain(() -> screen.canAct() && named(root(screen), title) != null), "interface draft shelf");
+            onMain(() -> button((View) named(root(screen), title).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> screen.canAct() && action(screen, "返回拼報清單").getWidth() > 0
+                    && named(root(screen), firstTask) != null), "editor toolbar laid out");
+            var originalHeader = onMain(() -> editorHeader(screen, title));
+            check(originalHeader.get(0).left < originalHeader.get(1).left
+                            && originalHeader.get(1).right <= originalHeader.get(2).left,
+                    "title is on the left with list and settings on the right");
+            onMain(() -> action(screen, "切換為精簡模式").performClick());
+            await(() -> onMain(() -> action(screen, "切換為詳細模式").getWidth() > 0), "compact mode laid out");
+            check(onMain(() -> editorHeader(screen, title).equals(originalHeader)), "compact mode keeps header and content bounds");
+            check(onMain(() -> named(root(screen), fourthTask) != null), "compact mode expands the whole list");
+            check(!vault.draft(draft.id()).blocks().get(0).expanded(), "compact mode preserves the saved fold");
+            onMain(() -> action(screen, "返回拼報清單").performClick());
+            await(() -> onMain(() -> screen.canAct() && named(root(screen), other.title()) != null), "back to shelf");
+            onMain(() -> button((View) named(root(screen), other.title()).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> screen.canAct() && action(screen, "切換為精簡模式") != null),
+                    "another draft still defaults to detail");
+            onMain(() -> action(screen, "返回拼報清單").performClick());
+            await(() -> onMain(() -> screen.canAct() && named(root(screen), title) != null), "back from the other draft");
+            onMain(() -> button((View) named(root(screen), title).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> screen.canAct() && action(screen, "切換為詳細模式") != null
+                    && named(root(screen), fourthTask) != null), "reopened draft remembers compact mode");
+            onMain(() -> action(screen, "切換為詳細模式").performClick());
+            await(() -> onMain(() -> action(screen, "切換為精簡模式").getWidth() > 0), "details laid out");
+            check(onMain(() -> named(root(screen), fourthTask) == null), "returning to detail restores the folded list");
+            onMain(() -> named(root(screen), firstTask).performClick());
+            check(onMain(() -> dialog(screen) == null), "Pinbao item text does not open an editor");
+            onMain(() -> described(root(screen), firstTask).performClick());
+            await(() -> onMain(() -> screen.canAct() && named(root(screen), "已完成 1／4") != null && dialog(screen) == null),
+                    "Pinbao checkbox toggles and updates progress");
+            onMain(() -> action(screen, "卡片選項").performClick());
+            onMain(() -> choose(dialog(screen).getListView(), "編輯"));
+            check(onMain(() -> editInput(screen) instanceof ChecklistInput input
+                    && input.getText().toString().equals(firstTask + "\n第二項\n第三項\n" + fourthTask)
+                    && input.items().get(3).checked()), "Pinbao edits plain labels and keeps existing checks");
+            onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            longPress(clipPoint(screen, firstTask));
+            await(() -> onMain(() -> action(screen, "退出多選") != null && action(screen, "退出多選").getWidth() > 0),
+                    "long pressing list text enters selection");
+            check(onMain(() -> editorHeader(screen, title).equals(originalHeader)), "selection keeps header and content bounds");
+            check(onMain(() -> !action(screen, "與來源不同").isEnabled()), "the source menu is inactive during multi-select");
+            onMain(() -> action(screen, "選取卡片").performClick());
+            check(onMain(() -> named(root(screen), "已選 2 張") != null), "unselected status selects a card");
+            onMain(() -> action(screen, "取消選取卡片").performClick());
+            check(onMain(() -> named(root(screen), "已選 1 張") != null), "selected status deselects a card");
+            onMain(() -> action(screen, "退出多選").performClick());
+
+            onMain(() -> cardAction(screen, source.content(), "卡片選項").performClick());
+            check(onMain(() -> dialog(screen).getListView().getCount() == 2), "card options contain edit and delete");
+            onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            onMain(() -> action(screen, "與來源不同").performClick());
+            await(() -> onMain(() -> dialog(screen) != null && dialog(screen).getListView() != null), "source indicator opens its menu");
+            onMain(() -> choose(dialog(screen).getListView(), "從剪輯更新"));
+            await(() -> onMain(() -> dialog(screen) != null && button(dialogRoot(screen), "更新卡片") != null),
+                    "source menu reaches the comparison");
+            check(onMain(() -> named(dialogRoot(screen), updatedSource) != null), "comparison contains the new source");
+            onMain(() -> dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+            await(() -> onMain(() -> screen.canAct() && action(screen, "與來源不同") == null), "source applied");
+            check(vault.draft(draft.id()).blocks().get(2).content().equals(updatedSource), "source updated in place");
+
+            onMain(() -> action(screen, "新增區塊").performClick());
+            check(onMain(() -> {
+                ListView options = (ListView) find(dialogRoot(screen), v -> v instanceof ListView);
+                return options.getCount() == 3 && options.getItemAtPosition(0).equals("Markdown")
+                        && options.getItemAtPosition(1).equals("清單") && options.getItemAtPosition(2).equals("網址");
+            }), "new block picker is limited to Markdown, list, and URL");
+            selectPickerRow(screen, "Markdown");
+            String appended = "預設放在末尾";
+            saveNewBlock(screen, appended);
+            await(() -> onMain(() -> screen.canAct() && named(root(screen), appended) != null), "new block appended");
+            check(vault.draft(draft.id()).blocks().get(3).content().equals(appended), "default assignment appends next block");
+
+            onMain(() -> action(screen, "拼報設定").performClick());
+            onMain(() -> choose(dialog(screen).getListView(), "插入／新增位置 · 最後面"));
+            onMain(() -> choose(dialog(screen).getListView(), "最前面"));
+            check(preferences.getBoolean("insert_at_start", false), "placement setting uses persistent shared preferences");
+            onMain(() -> action(screen, "插入剪輯").performClick());
+            await(() -> onMain(() -> dialog(screen) != null
+                    && described(dialogRoot(screen), "插入剪輯欄位") != null), "column filter available");
+            var filter = onMain(() -> (android.widget.Spinner) described(dialogRoot(screen), "插入剪輯欄位"));
+            check(onMain(() -> filter.getSelectedItem().equals("全部欄位")), "insert picker starts with all columns");
+            runOnMainSync(() -> filter.setSelection(configured.index(second) + 1));
+            await(() -> onMain(() -> pickerHasTitle(screen, custom) && !pickerHasTitle(screen, image.content())),
+                    "second column shows the custom title");
+            selectPickerRow(screen, custom);
+            runOnMainSync(() -> filter.setSelection(configured.index(first) + 1));
+            await(() -> onMain(() -> pickerHasTitle(screen, image.content()) && pickerHasTitle(screen, "私密 · ****")
+                    && !pickerHasTitle(screen, secret.content())), "first column shows the fallback title and private mask");
+            selectPickerRow(screen, image.content());
+            onMain(() -> button(dialogRoot(screen), "插入 2 筆").performClick());
+            await(() -> onMain(() -> screen.canAct() && dialog(screen) == null), "filtered selection inserted");
+            Draft stored = vault.draft(draft.id());
+            check(stored.blocks().get(0).sourceId().equals(titled.id()) && stored.blocks().get(1).sourceId().equals(image.id())
+                            && stored.blocks().get(2).id().equals(list.id()),
+                    "beginning insertion retains cross-column order and existing cards");
+            check(Article.exportMarkdown(stored).contains("> " + quote.content()), "legacy quote still exports");
+            onMain(() -> action(screen, "新增區塊").performClick());
+            selectPickerRow(screen, "Markdown");
+            String prepended = "新區塊放在開頭";
+            saveNewBlock(screen, prepended);
+            await(() -> onMain(() -> screen.canAct() && named(root(screen), prepended) != null), "new block prepended");
+            check(vault.draft(draft.id()).blocks().get(0).content().equals(prepended), "new block follows preferred position");
+
+            scrollToPortrait(screen);
+            await(() -> onMain(() -> draftPortraitHeight(screen) == screen.dp(120)), "collapsed portrait decodes to 120dp at device density");
+            onMain(() -> action(screen, "切換為精簡模式").performClick());
+            scrollToPortrait(screen);
+            await(() -> onMain(() -> draftPortraitHeight(screen) > screen.dp(120)),
+                    "compact portrait decodes a larger bitmap for the expanded viewport");
+            check(!vault.draft(draft.id()).blocks().get(2).expanded(), "compact image expansion preserves the saved fold");
+        } finally {
+            runOnMainSync(screen::finish);
+            vault.deleteDraft(vault.draft(draft.id()));
+            vault.deleteDraft(vault.draft(other.id()));
+            preferences.edit().remove("compact_" + draft.id()).apply();
+            vault.deleteClips(Set.of(tasks.id(), image.id(), titled.id(), secret.id(), source.id()));
+            if (hadPlacement) preferences.edit().putBoolean("insert_at_start", savedPlacement).commit();
+            else preferences.edit().remove("insert_at_start").commit();
+            vault.updateBoard(vault.board(), original);
+        }
+    }
+
+    private static android.widget.ImageView draftPortrait(MainActivity screen) {
+        int[] remaining = {2};
+        return (android.widget.ImageView) find(root(screen), view ->
+                view instanceof android.widget.ImageView && ("拼報圖片".equals(view.getContentDescription())
+                        || "圖片無法顯示".equals(view.getContentDescription())) && --remaining[0] == 0);
+    }
+
+    private static int draftPortraitHeight(MainActivity screen) {
+        var image = draftPortrait(screen);
+        return image != null && image.getDrawable() instanceof android.graphics.drawable.BitmapDrawable bitmap
+                ? bitmap.getBitmap().getHeight() : 0;
+    }
+
+    private void scrollToPortrait(MainActivity screen) throws Exception {
+        await(() -> onMain(() -> draftPortrait(screen) != null && draftPortrait(screen).getHeight() > 0),
+                "portrait card laid out");
+        runOnMainSync(() -> {
+            var view = draftPortrait(screen);
+            view.requestRectangleOnScreen(new android.graphics.Rect(0, 0, view.getWidth(), screen.dp(64)), true);
+        });
+    }
+
+    private void saveNewBlock(MainActivity screen, String value) {
+        runOnMainSync(() -> {
+            editInput(screen).setText(value);
+            dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        });
+    }
+
+    private static int labeledCount(View root, String label) {
+        int count = hasLabel(root, label) ? 1 : 0;
+        if (root instanceof ViewGroup group) {
+            for (int i = 0; i < group.getChildCount(); i++) count += labeledCount(group.getChildAt(i), label);
+        }
+        return count;
+    }
+
+    private static List<android.graphics.Rect> editorHeader(MainActivity screen, String title) {
+        return List.of(bounds(named(root(screen), title)), bounds(action(screen, "返回拼報清單")),
+                bounds(action(screen, "拼報設定")), bounds(find(root(screen), v -> v instanceof ScrollView)));
+    }
+
+    private static android.graphics.Rect bounds(View view) {
+        int[] location = new int[2];
+        view.getLocationOnScreen(location);
+        return new android.graphics.Rect(location[0], location[1],
+                location[0] + view.getWidth(), location[1] + view.getHeight());
+    }
+
+    private static ListView pickerList(MainActivity screen) {
+        return (ListView) find(dialogRoot(screen), v -> v instanceof ListView);
+    }
+
+    private static boolean pickerHasTitle(MainActivity screen, String title) {
+        ListView picker = pickerList(screen);
+        for (int i = 0; i < picker.getCount(); i++) if (title.equals(picker.getItemAtPosition(i))) return true;
+        return false;
+    }
+
+    private void selectPickerRow(MainActivity screen, String title) {
+        onMain(() -> {
+            ListView picker = pickerList(screen);
+            for (int i = 0; i < picker.getCount(); i++) {
+                if (title.equals(picker.getItemAtPosition(i))) {
+                    return picker.performItemClick(picker.getAdapter().getView(i, null, picker), i, i);
+                }
+            }
+            throw new AssertionError("Missing picker item " + title);
+        });
     }
 
     private void cardManagement(Vault vault, String marker) throws Exception {
@@ -990,22 +1253,40 @@ public final class PinbaoRegression extends Instrumentation {
             onMain(() -> action(screen, "新增文字").performClick());
             onMain(() -> choose(dialog(screen).getListView(), "清單"));
             runOnMainSync(() -> {
-                editInput(screen).setText(checked);
+                editInput(screen).setText(item + "\n第二項");
+                dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            });
+            await(() -> onMain(() -> screen.canAct() && described(root(screen), item) != null),
+                    "new task list renders on the clip card");
+            onMain(() -> described(root(screen), item).performClick());
+            await(() -> onMain(() -> screen.canAct() && named(root(screen), "已完成 1／2") != null),
+                    "first task checked");
+            created = vault.list().stream().filter(entry -> entry.content().equals(checked)).findFirst().orElseThrow();
+            onMain(() -> named(root(screen), item).performClick());
+            runOnMainSync(() -> {
+                ChecklistInput input = (ChecklistInput) editInput(screen);
+                check(input.getText().toString().equals(item + "\n第二項"), "gutter markers stay out of editable text");
+                input.getText().insert(0, "[x] 字面文字\n");
+                input.getText().insert(input.length(), "\n貼上第一行\n貼上第二行");
+                var pasted = input.items();
+                check(pasted.size() == 5 && pasted.get(0).text().equals("[x] 字面文字")
+                        && !pasted.get(0).checked() && pasted.get(1).checked()
+                        && !pasted.get(3).checked(), "paste preserves existing checks and literal markers");
+                input.getText().delete(input.getText().toString().indexOf("\n貼上第一行"), input.length());
+                input.getText().delete(0, "[x] 字面文字\n".length());
                 named(dialogRoot(screen), "有序").performClick();
                 dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
             });
             await(() -> onMain(() -> screen.canAct() && named(root(screen), "1. " + item) != null),
-                    "new ordered list renders on the clip card");
-            created = vault.list().stream().filter(entry -> entry.content().equals(checked)).findFirst().orElseThrow();
+                    "ordered style renders on the clip card");
+            created = vault.entry(created.id());
             check(created.format() == TextFormat.LIST_ORDERED, "clip style is stored beside canonical checked data");
             check(Vault.Entry.fromJson(created.toJson()).equals(created), "typed clip survives JSON round trip");
 
             draft = vault.createDraft("清單 " + marker);
             Draft target = draft;
-            onMain(() -> {
-                View row = named(root(screen), "1. " + item);
-                return described((View) row.getParent().getParent(), "加入拼報").performClick();
-            });
+            String clipId = created.id();
+            onMain(() -> described(root(screen).findViewWithTag(clipId), "加入拼報").performClick());
             await(() -> onMain(() -> dialog(screen) != null && dialog(screen).getListView() != null), "list Pinbao picker");
             onMain(() -> choose(dialog(screen).getListView(), target.title()));
             await(() -> onMain(() -> screen.canAct() && dialog(screen) == null), "list added to Pinbao");
@@ -1023,17 +1304,15 @@ public final class PinbaoRegression extends Instrumentation {
                     && Checklist.items(vault.entry(created.id()).content()).get(0).checked(),
                     "full-preview toggle updates the Pinbao copy only");
 
-            View listRow = onMain(() -> named(root(screen), "1. " + item));
-            View card = (View) listRow.getParent().getParent();
-            onMain(() -> button(card, "編輯清單").performClick());
+            onMain(() -> named(root(screen), "1. " + item).performClick());
             runOnMainSync(() -> {
                 named(dialogRoot(screen), "待辦").performClick();
                 dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
             });
-            await(() -> onMain(() -> named(root(screen), item) instanceof android.widget.CheckBox box
+            await(() -> onMain(() -> described(root(screen), item) instanceof android.widget.CheckBox box
                     && box.isChecked()), "switching back to tasks recalls the checked state");
-            onMain(() -> named(root(screen), item).performClick());
-            await(() -> onMain(() -> named(root(screen), item) instanceof android.widget.CheckBox box
+            onMain(() -> described(root(screen), item).performClick());
+            await(() -> onMain(() -> described(root(screen), item) instanceof android.widget.CheckBox box
                     && !box.isChecked() && screen.canAct()), "the native checkbox changes the saved clip");
             check(!Checklist.items(vault.entry(created.id()).content()).get(0).checked(),
                     "native checkbox is persisted");
@@ -1275,7 +1554,7 @@ public final class PinbaoRegression extends Instrumentation {
             runOnMainSync(() -> {
                 AlertDialog shown = dialog(activity);
                 ListView choices = (ListView) find(shown.getWindow().getDecorView(), v -> v instanceof ListView);
-                check(choices != null && choices.getCount() > 3, "card block picker");
+                check(choices != null && choices.getCount() == 3, "card block picker");
                 shown.dismiss();
             });
             onMain(() -> action(activity, "插入剪輯").performClick());
@@ -1322,11 +1601,11 @@ public final class PinbaoRegression extends Instrumentation {
             onMain(() -> action(activity, "切換為詳細模式").performClick());
             onMain(() -> cardAction(activity, source.content(), "卡片選項").performClick());
             await(() -> onMain(() -> dialog(activity) != null), "source menu ready");
-            runOnMainSync(() -> {
-                ListView menu = dialog(activity).getListView();
-                check("從剪輯更新".equals(menu.getItemAtPosition(1)), "update option for differences");
-                menu.performItemClick(menu.getChildAt(1), 1, 1);
-            });
+            check(onMain(() -> dialog(activity).getListView().getCount() == 2), "edit menu excludes source update");
+            onMain(() -> dialog(activity).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            onMain(() -> action(activity, "與來源不同").performClick());
+            await(() -> onMain(() -> dialog(activity) != null && dialog(activity).getListView() != null), "source options ready");
+            onMain(() -> choose(dialog(activity).getListView(), "從剪輯更新"));
             await(() -> onMain(() -> {
                 AlertDialog shown = dialog(activity);
                 Button confirm = shown == null ? null : shown.getButton(AlertDialog.BUTTON_POSITIVE);
@@ -1373,11 +1652,8 @@ public final class PinbaoRegression extends Instrumentation {
                     "every main toolbar control keeps its position");
             await(() -> onMain(() -> action(activity, "分隔線").getHeight() > 0), "divider laid out");
             check(onMain(() -> action(activity, "分隔線").getHeight() <= activity.dp(2)), "divider is a thin line");
-            await(() -> onMain(() -> body(activity, longText).isClickable()), "compact body offers expand");
-            check(onMain(() -> ((TextView) named(root(activity), longText)).getMaxLines() == 3), "three line fold");
-            onMain(() -> body(activity, longText).performClick());
-            await(() -> onMain(() -> activity.canAct()
-                    && ((TextView) named(root(activity), longText)).getMaxLines() > 3), "full card");
+            check(onMain(() -> ((TextView) named(root(activity), longText)).getMaxLines() > 3),
+                    "compact mode shows the full card without a tap");
 
             ScrollView readingScroll = onMain(() -> (ScrollView) find(root(activity), v -> v instanceof ScrollView));
             runOnMainSync(() -> readingScroll.scrollTo(0, 150));
@@ -1455,12 +1731,15 @@ public final class PinbaoRegression extends Instrumentation {
             await(() -> storedOrder(vault, draft.id(), blocks.get(1), blocks.get(0)) && onMain(activity::canAct),
                     "move whole group past outside card");
             onMain(() -> action(activity, "切換為精簡模式").performClick());
-            await(() -> onMain(() -> action(activity, "展開串聯 驗收串聯") != null
-                    && action(activity, "串聯選項 驗收串聯") == null), "compact group open affordance");
-            onMain(() -> action(activity, "展開串聯 驗收串聯").performClick());
             await(() -> onMain(() -> activity.canAct() && named(root(activity), "排序項目 2") != null
-                    && named(root(activity), "驗收串聯") == null), "group unfolds with header hidden");
+                    && named(root(activity), "驗收串聯") == null
+                    && action(activity, "串聯選項 驗收串聯") == null), "compact mode expands a folded group");
             onMain(() -> action(activity, "切換為詳細模式").performClick());
+            await(() -> onMain(() -> action(activity, "展開串聯 驗收串聯") != null
+                    && named(root(activity), "排序項目 2") == null), "detail restores the folded group");
+            onMain(() -> action(activity, "展開串聯 驗收串聯").performClick());
+            await(() -> onMain(() -> activity.canAct() && named(root(activity), "排序項目 2") != null),
+                    "group is open for reorder");
 
             Point inner = onMain(() -> center(dragHandle(activity, 2)));
             Point before = onMain(() -> {
@@ -1567,7 +1846,7 @@ public final class PinbaoRegression extends Instrumentation {
             MainActivity screen = activity;
             await(() -> onMain(() -> screen.canAct() && named(root(screen), original) != null), "clip actions");
             check(onMain(() -> clipAction(screen, original, "開啟").isEnabled()
-                    && !clipAction(screen, image.content(), "開啟").isEnabled()
+                    && !button(root(screen).findViewWithTag(image.id()), "開啟").isEnabled()
                     && clipAction(screen, original, "編輯") == null), "consistent card controls");
             onMain(() -> clipAction(screen, original, "置頂").performClick());
             await(() -> onMain(() -> screen.canAct() && clipAction(screen, original, "置頂").isSelected()),
@@ -1576,7 +1855,7 @@ public final class PinbaoRegression extends Instrumentation {
             check(onMain(() -> action(screen, "新增文字") != null
                     && button(root(screen), "PDF") == null && button(root(screen), "收藏") == null
                     && button(root(screen), "待讀") == null), "only current filters and actions are visible");
-            onMain(() -> clipAction(screen, image.content(), "更多").performClick());
+            onMain(() -> button(root(screen).findViewWithTag(image.id()), "更多").performClick());
             onMain(() -> choose(dialog(screen).getListView(), "編輯網址"));
             String imageUrl = "https://example.net/image/" + marker;
             runOnMainSync(() -> {
@@ -1584,7 +1863,7 @@ public final class PinbaoRegression extends Instrumentation {
                 dialog(screen).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
             });
             await(() -> onMain(() -> screen.canAct() && dialog(screen) == null
-                    && clipAction(screen, image.content(), "開啟").isEnabled()), "image has primary URL");
+                    && button(root(screen).findViewWithTag(image.id()), "開啟").isEnabled()), "image has primary URL");
             check(vault.entry(image.id()).url().equals(imageUrl), "image URL persisted");
             inspectClipImage(screen, image);
 
@@ -1775,15 +2054,15 @@ public final class PinbaoRegression extends Instrumentation {
 
     private void inspectClipImage(MainActivity screen, Vault.Entry image) {
         onMain(() -> {
-            View thumbnail = described((View) named(root(screen), image.content()).getParent(), "剪輯圖片縮圖");
+            View thumbnail = described(root(screen).findViewWithTag(image.id()), "剪輯圖片縮圖");
             return thumbnail.requestRectangleOnScreen(new android.graphics.Rect(
                     0, 0, thumbnail.getWidth(), thumbnail.getHeight()), true);
         });
         await(() -> onMain(() -> {
-            View thumbnail = described((View) named(root(screen), image.content()).getParent(), "剪輯圖片縮圖");
+            View thumbnail = described(root(screen).findViewWithTag(image.id()), "剪輯圖片縮圖");
             return thumbnail instanceof android.widget.ImageView view && view.getDrawable() != null;
         }), "public clip decodes an inline thumbnail");
-        onMain(() -> described((View) named(root(screen), image.content()).getParent(), "剪輯圖片縮圖").performClick());
+        onMain(() -> described(root(screen).findViewWithTag(image.id()), "剪輯圖片縮圖").performClick());
         await(() -> onMain(() -> dialog(screen) != null
                 && find(dialogRoot(screen), view -> view instanceof ZoomImage) != null), "fullscreen image");
         await(() -> onMain(() -> {

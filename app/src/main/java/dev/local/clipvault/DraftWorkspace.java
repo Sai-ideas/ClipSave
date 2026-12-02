@@ -2,6 +2,7 @@ package dev.local.clipvault;
 
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.BitmapFactory;
@@ -14,14 +15,17 @@ import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
@@ -32,22 +36,25 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
+import java.util.function.IntSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
 final class DraftWorkspace {
     static final int EXPORT_REQUEST = 14;
     private static final int BLOCK_SPACING = 10;
+    private static final String INSERT_AT_START = "insert_at_start";
 
     private final MainActivity activity;
     private final Vault vault;
+    private final SharedPreferences preferences;
     private final int ink, muted, accent, surfaceSoft, danger;
     private boolean active;
     private boolean reloadShelf;
@@ -57,17 +64,19 @@ final class DraftWorkspace {
     private LinearLayout editorBar;
     private final CardSelection selection = new CardSelection();
     private boolean reading;
-    private Map<String, Bitmap> cardImages = Collections.emptyMap();
+    private final CardImages draftImages;
     private Set<String> sourceDifferences = Collections.emptySet();
     private Position remembered;
-    private record Position(String draftId, int scrollY, boolean reading) {}
-    private record Opened(Draft draft, Map<String, Bitmap> images, Set<String> sourceDifferences) {}
+    private record Position(String draftId, int scrollY) {}
+    private record Opened(Draft draft, Set<String> sourceDifferences) {}
     private record Export(String id, long updatedAt, boolean sensitive, Uri location) {}
     private record DeleteTarget(Draft draft, List<Draft> shelf) {}
 
     DraftWorkspace(MainActivity activity, Vault vault) {
         this.activity = activity;
         this.vault = vault;
+        draftImages = new CardImages(activity);
+        preferences = activity.getSharedPreferences("pinbao", android.content.Context.MODE_PRIVATE);
         ink = activity.getColor(R.color.vault_text);
         muted = activity.getColor(R.color.vault_secondary_text);
         accent = activity.getColor(R.color.vault_accent);
@@ -111,7 +120,7 @@ final class DraftWorkspace {
 
     void switchToClips() {
         remembered = current == null ? null : new Position(current.id(),
-                ((ScrollView) page.getParent()).getScrollY(), reading);
+                ((ScrollView) page.getParent()).getScrollY());
         activity.openClips();
     }
 
@@ -178,7 +187,7 @@ final class DraftWorkspace {
                 () -> activity.runForeground(() -> {
                     Draft stored = vault.draft(draft.id());
                     if (stored.sensitive() && !draft.sensitive()) throw new Vault.Limit("請重新開啟私密拼報。");
-                    return editorData(stored, loadImages(stored, Collections.emptyMap(), true));
+                    return editorData(stored);
                 }, opened -> renderDraft(opened, position)));
     }
 
@@ -196,43 +205,81 @@ final class DraftWorkspace {
         });
     }
 
+    private record ClipChoices(List<Vault.Entry> entries, ClipBoard board) {}
+
     private void pickClip(Draft draft) {
         int remaining = Draft.MAX_BLOCKS - draft.blocks().size();
         if (remaining <= 0) {
             activity.toast("每份拼報最多 " + Draft.MAX_BLOCKS + " 個區塊。");
             return;
         }
-        activity.runForeground(vault::list, entries -> {
-            ArrayList<Vault.Entry> available = new ArrayList<>();
-            for (Vault.Entry entry : entries) {
-                if (!entry.attachment() || Vault.supportsAttachment(entry.mime())) available.add(entry);
-            }
-            if (available.isEmpty()) {
+        activity.runForeground(() -> {
+            ArrayList<Vault.Entry> entries = new ArrayList<>();
+            for (Vault.Entry entry : vault.list()) if (entry.canAddToPinbao()) entries.add(entry);
+            return new ClipChoices(entries, vault.board());
+        }, choices -> {
+            if (choices.entries().isEmpty()) {
                 activity.toast("先收錄文字、網址或圖片，再插入拼報。");
                 return;
             }
-            showClipSelection(draft, available, remaining);
+            showClipSelection(draft, choices, remaining);
         });
     }
 
-    private void showClipSelection(Draft draft, List<Vault.Entry> available, int remaining) {
+    private void showClipSelection(Draft draft, ClipChoices choices, int remaining) {
         DraftSheet sheet = new DraftSheet(activity, "插入剪輯", "插入 0 筆", draft.sensitive());
-        LinkedHashSet<Integer> selection = new LinkedHashSet<>();
+        Map<String, Vault.Entry> selection = new LinkedHashMap<>();
+        List<Vault.Entry> visible = new ArrayList<>(choices.entries());
+        List<ClipBoard.Column> columns = choices.board().columns();
+        List<String> labels = new ArrayList<>(List.of("全部欄位"));
+        for (ClipBoard.Column column : columns) labels.add(column.name());
+        Spinner filter = new Spinner(activity, Spinner.MODE_DROPDOWN);
+        filter.setContentDescription("插入剪輯欄位");
+        filter.setMinimumHeight(activity.dp(48));
+        ArrayAdapter<String> filters = new ArrayAdapter<>(activity, android.R.layout.simple_spinner_item, labels);
+        filters.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        filter.setAdapter(filters);
+        sheet.body.addView(filter, activity.margins(-1, -2, 0, 6));
+
+        TextView empty = activity.text("這個欄位沒有可插入的剪輯。", 15, muted, false);
+        empty.setVisibility(View.GONE);
+        sheet.body.addView(empty, activity.margins(-1, -2, 8, 0));
         IntFunction<String> heading = index -> {
+            Vault.Entry entry = visible.get(index);
+            String title = entry.sensitive() ? "私密 · " + entry.displayTitle() : entry.displayTitle();
             int order = 1;
-            for (int selected : selection) {
-                if (selected == index) return order + " · " + (available.get(index).sensitive() ? "私密" : available.get(index).type());
+            for (String id : selection.keySet()) {
+                if (id.equals(entry.id())) return order + " · " + title;
                 order++;
             }
-            return (available.get(index).sensitive() ? "私密" : available.get(index).type());
+            return title;
         };
-        ListView list = pickerCards(available.size(), heading, index -> clipLabel(available.get(index)),
-                selection::contains);
-        sheet.body.addView(list, new LinearLayout.LayoutParams(-1, -1));
+        ListView list = pickerCards(visible::size, heading, index -> {
+            Vault.Entry entry = visible.get(index);
+            return entry.sensitive() || entry.image() || entry.content().equals(entry.displayTitle()) ? null : entry.content();
+        }, index -> selection.containsKey(visible.get(index).id()));
+        sheet.body.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+        filter.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int index, long id) {
+                visible.clear();
+                for (Vault.Entry entry : choices.entries()) {
+                    if (index == 0 || choices.board().columnOf(entry.id()).equals(columns.get(index - 1).id())) {
+                        visible.add(entry);
+                    }
+                }
+                ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
+                list.setSelection(0);
+                empty.setVisibility(visible.isEmpty() ? View.VISIBLE : View.GONE);
+            }
+
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
+        });
+
         Button insert = sheet.apply;
         insert.setEnabled(false);
         list.setOnItemClickListener((parent, row, index, id) -> {
-            if (!selection.add(index)) selection.remove(index);
+            Vault.Entry entry = visible.get(index);
+            if (selection.remove(entry.id()) == null) selection.put(entry.id(), entry);
             ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
             int count = selection.size();
             insert.setText(count > remaining ? "最多可插入 " + remaining + " 筆" : "插入 " + count + " 筆");
@@ -240,22 +287,20 @@ final class DraftWorkspace {
         });
         insert.setOnClickListener(view -> {
             if (!activity.canAct() || !insert.isEnabled()) return;
-            ArrayList<Vault.Entry> selected = new ArrayList<>(selection.size());
-            for (int index : selection) selected.add(available.get(index));
             sheet.dismiss();
-            insert(draft, selected, false);
+            insert(draft, new ArrayList<>(selection.values()), false);
         });
     }
 
     private record PickerRow(LinearLayout frame, LinearLayout card, TextView title, TextView subtitle) {}
 
-    private ListView pickerCards(int count, IntFunction<String> titles, IntFunction<String> subtitles,
+    private ListView pickerCards(IntSupplier count, IntFunction<String> titles, IntFunction<String> subtitles,
                                  java.util.function.IntPredicate selected) {
         ListView list = new ListView(activity);
         list.setDivider(null);
         list.setSelector(android.R.color.transparent);
         list.setAdapter(new BaseAdapter() {
-            @Override public int getCount() { return count; }
+            @Override public int getCount() { return count.getAsInt(); }
             @Override public Object getItem(int index) { return titles.apply(index); }
             @Override public long getItemId(int index) { return index; }
 
@@ -267,6 +312,8 @@ final class DraftWorkspace {
                     LinearLayout card = panel();
                     card.setMinimumHeight(activity.dp(48));
                     TextView title = activity.text("", 15, ink, true);
+                    title.setMaxLines(1);
+                    title.setEllipsize(TextUtils.TruncateAt.END);
                     TextView subtitle = activity.text("", 15, muted, false);
                     subtitle.setMaxLines(3);
                     subtitle.setEllipsize(TextUtils.TruncateAt.END);
@@ -298,23 +345,20 @@ final class DraftWorkspace {
         boolean sensitive = draft.sensitive() || selected.stream().anyMatch(Vault.Entry::sensitive);
         ArrayList<String> ids = new ArrayList<>(selected.size());
         for (Vault.Entry entry : selected) ids.add(entry.id());
+        boolean atStart = insertAtStart();
         activity.authorize(sensitive, "插入私密剪輯", () -> {
             if (fromClips) {
-                activity.runForeground(() -> vault.addDraftClips(draft.id(), ids, sensitive),
+                activity.runForeground(() -> vault.addDraftClips(draft.id(), ids, sensitive, atStart),
                         saved -> activity.toast("已加入拼報"));
                 return;
             }
-            Map<String, Bitmap> cached = current != null && current.id().equals(draft.id())
-                    ? cardImages : Collections.emptyMap();
-            activity.runForeground(() -> {
-                Draft stored = vault.addDraftClips(draft.id(), ids, sensitive);
-                return editorData(stored, loadImages(stored, cached, true));
-            }, this::renderDraft);
+            activity.runForeground(() ->
+                    editorData(vault.addDraftClips(draft.id(), ids, sensitive, atStart)), this::renderDraft);
         });
     }
 
-    private Opened editorData(Draft draft, Map<String, Bitmap> images) throws Exception {
-        return new Opened(draft, images, vault.draftSourceDifferences(draft));
+    private Opened editorData(Draft draft) throws Exception {
+        return new Opened(draft, vault.draftSourceDifferences(draft));
     }
 
     private void renderDraft(Opened opened) {
@@ -322,31 +366,25 @@ final class DraftWorkspace {
     }
 
     private void renderDraft(Opened opened, Position position) {
-        renderDraft(opened.draft(), position, opened.images(), opened.sourceDifferences(), false);
+        renderDraft(opened.draft(), position, opened.sourceDifferences(), false);
     }
 
     private void renderDraft(Draft draft) {
-        renderDraft(draft, null, null, null, false);
+        renderDraft(draft, null, null, false);
     }
 
-    private void renderDraft(Draft draft, Position position, Map<String, Bitmap> images, Set<String> differences,
+    private void renderDraft(Draft draft, Position position, Set<String> differences,
                              boolean keepPreview) {
         boolean sameDraft = active && current != null && current.id().equals(draft.id()) && page != null;
         int offset = position != null ? position.scrollY()
                 : sameDraft ? ((ScrollView) page.getParent()).getScrollY() : 0;
-        if (!sameDraft) resetEditorMode();
-        if (position != null) reading = position.reading();
-        if (images != null) cardImages = images;
-        if (differences != null) sourceDifferences = differences;
-        if (!cardImages.isEmpty()) {
-            HashMap<String, Bitmap> retained = new HashMap<>();
-            for (Draft.Block block : draft.blocks()) {
-                if (block.image() && cardImages.containsKey(block.sourceId())) {
-                    retained.put(block.sourceId(), cardImages.get(block.sourceId()));
-                }
-            }
-            cardImages = retained;
+        if (!sameDraft) {
+            resetEditorMode();
+            reading = preferences.getBoolean(modeKey(draft), false);
+        } else {
+            draftImages.reset();
         }
+        if (differences != null) sourceDifferences = differences;
         active = true;
         reloadShelf = false;
         current = draft;
@@ -361,7 +399,7 @@ final class DraftWorkspace {
         }
         bindEditorToolbar(draft);
         ScrollView scroll = (ScrollView) page.getParent();
-        scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> activity.linkPreviews.loadVisible());
+        scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> loadVisiblePreviews());
         if (draft.blocks().isEmpty()) {
             add(activity.text("插入素材或寫一段文字開始。", 15, muted, false), 16);
         } else {
@@ -369,15 +407,13 @@ final class DraftWorkspace {
         }
         scroll.post(() -> {
             if (offset > 0) scroll.scrollTo(0, offset);
-            activity.linkPreviews.loadVisible();
+            loadVisiblePreviews();
         });
     }
 
     private void bindEditorToolbar(Draft draft) {
         LinearLayout header = activity.row();
-        Button back = activity.toolbarControl("清單", "返回拼報清單", this::goBack);
-        back.setContentDescription("返回拼報清單");
-        header.addView(back);
+        header.setMinimumHeight(activity.dp(48));
         LinearLayout identity = activity.column();
         TextView title = activity.text(draft.title(), 20, ink, true);
         title.setMaxLines(1);
@@ -386,12 +422,19 @@ final class DraftWorkspace {
         identity.addView(title);
         if (draft.sensitive()) {
             String detail = draft.containsPrivateBlocks() ? "受私密卡片保護" : "已開啟手動保護";
-            identity.addView(activity.text(detail, 12, muted, false));
+            TextView privacy = activity.text(detail, 12, muted, false);
+            privacy.setMaxLines(1);
+            privacy.setEllipsize(TextUtils.TruncateAt.END);
+            identity.addView(privacy);
         }
         LinearLayout.LayoutParams identityLayout = new LinearLayout.LayoutParams(0, -2, 1);
         identityLayout.setMarginStart(activity.dp(8));
         header.addView(identity, identityLayout);
+        Button back = activity.toolbarControl("清單", "返回拼報清單", this::goBack);
+        back.setSingleLine(true);
+        header.addView(back);
         Button options = activity.toolbarControl("設定", "拼報設定", () -> editorOptions(draft));
+        options.setSingleLine(true);
         options.setEnabled(!selection.active());
         header.addView(options);
         editorBar.addView(header);
@@ -416,19 +459,61 @@ final class DraftWorkspace {
             actions = activity.selectionToolbar(selection, available, () -> renderDraft(draft),
                     () -> deleteSelected(draft), group);
         }
-        editorBar.addView(actions);
+        addEditorActions(actions);
+    }
+
+    private void addEditorActions(LinearLayout actions) {
+        // Let labels retain their font size on narrow screens and keep the row height stable between modes.
+        float totalWeight = 0;
+        float widthPerWeight = 0;
+        for (int i = 0; i < actions.getChildCount(); i++) {
+            TextView control = (TextView) actions.getChildAt(i);
+            control.setSingleLine(true);
+            float weight = ((LinearLayout.LayoutParams) control.getLayoutParams()).weight;
+            float labelWidth = control.getPaint().measureText(control.getText().toString())
+                    + control.getPaddingLeft() + control.getPaddingRight() + activity.dp(control instanceof Button ? 2 : 8);
+            float minimum = control instanceof Button ? activity.dp(48) : 0;
+            widthPerWeight = Math.max(widthPerWeight, Math.max(minimum, labelWidth) / weight);
+            totalWeight += weight;
+        }
+        actions.setMinimumWidth((int) Math.ceil(widthPerWeight * totalWeight));
+        var font = activity.text("", 14, ink, true).getPaint().getFontMetrics();
+        int height = Math.max(activity.dp(48), (int) Math.ceil(font.bottom - font.top) + activity.dp(12));
+        HorizontalScrollView strip = new HorizontalScrollView(activity);
+        strip.setFillViewport(true);
+        strip.setHorizontalScrollBarEnabled(false);
+        strip.addView(actions, new HorizontalScrollView.LayoutParams(-2, -1));
+        editorBar.addView(strip, new LinearLayout.LayoutParams(-1, height));
     }
 
     private void editorOptions(Draft draft) {
         String lock = draft.manualLock() ? "關閉手動保護" : "開啟手動保護";
         String status = draft.containsPrivateBlocks() ? "私密卡片會維持保護"
                 : draft.manualLock() ? "開啟拼報時需要驗證" : "目前可直接開啟";
+        String placement = insertAtStart() ? "最前面" : "最後面";
         activity.show(new AlertDialog.Builder(activity).setTitle("拼報設定 · " + status)
-                .setItems(new String[]{lock, "重新命名", "刪除拼報"}, (dialog, which) -> {
-                    if (which == 0) toggleManualLock(draft);
-                    else if (which == 1) editText("重新命名", "輸入拼報標題", draft.title(), Draft.MAX_TITLE,
-                            false, title -> update(draft, title, draft.blocks()));
-                    else requestDelete(draft);
+                .setItems(new String[]{lock, "重新命名", "插入／新增位置 · " + placement, "刪除拼報"},
+                        (dialog, which) -> {
+                            switch (which) {
+                                case 0 -> toggleManualLock(draft);
+                                case 1 -> editText("重新命名", "輸入拼報標題", draft.title(), Draft.MAX_TITLE,
+                                        false, title -> update(draft, title, draft.blocks()));
+                                case 2 -> chooseInsertionPosition();
+                                case 3 -> requestDelete(draft);
+                                default -> {}
+                            }
+                        }).setNegativeButton("取消", null));
+    }
+
+    private boolean insertAtStart() {
+        return preferences.getBoolean(INSERT_AT_START, false);
+    }
+
+    private void chooseInsertionPosition() {
+        activity.show(new AlertDialog.Builder(activity).setTitle("插入／新增位置")
+                .setSingleChoiceItems(new String[]{"最前面", "最後面"}, insertAtStart() ? 0 : 1, (dialog, which) -> {
+                    preferences.edit().putBoolean(INSERT_AT_START, which == 0).apply();
+                    dialog.dismiss();
                 }).setNegativeButton("取消", null));
     }
 
@@ -438,14 +523,24 @@ final class DraftWorkspace {
         activity.authorize(true, label, () -> saveDraft(draft, draft.withManualLock(enable)));
     }
 
+    private static String modeKey(Draft draft) {
+        return "compact_" + draft.id();
+    }
+
     private void toggleReading(Draft draft) {
         reading = !reading;
+        preferences.edit().putBoolean(modeKey(draft), reading).apply();
         renderDraft(draft);
+    }
+
+    void loadVisiblePreviews() {
+        if (current != null) draftImages.loadVisible();
+        activity.linkPreviews.loadVisible();
     }
 
     private void resetEditorMode() {
         reading = false;
-        cardImages = Collections.emptyMap();
+        draftImages.clear();
         sourceDifferences = Collections.emptySet();
         selection.exit();
     }
@@ -502,11 +597,8 @@ final class DraftWorkspace {
             container.addView(header);
         } else if (selection.active()) {
             container.addView(groupSelection);
-        } else if (group.collapsed()) {
-            Button expand = activity.toolbarControl("▸ 展開串聯", "展開串聯 " + group.title(), toggleFold);
-            container.addView(expand);
         }
-        if (group.collapsed()) {
+        if (!reading && group.collapsed()) {
             if (selection.active()) {
                 container.addView(activity.text("已選 " + selected + "／" + group.members().size() + " 張", 13, accent, true));
             }
@@ -545,7 +637,7 @@ final class DraftWorkspace {
                 .anyMatch(block -> selected.contains(block.id()) && block.sensitive());
         activity.confirmCardDeletion(selected.size(), "所選卡片會從這份拼報移除，來源剪輯會保留。", () ->
                 activity.authorize(secure, "驗證後刪除私密卡片", () -> activity.runForeground(
-                        () -> editorData(vault.removeDraftBlocks(draft, selected, secure), null), stored -> {
+                        () -> editorData(vault.removeDraftBlocks(draft, selected, secure)), stored -> {
                             selection.exit();
                             if (current != null && current.id().equals(draft.id())) renderDraft(stored);
                             else if (active) openShelf();
@@ -560,7 +652,7 @@ final class DraftWorkspace {
     }
 
     private void saveSelectionChange(Draft original, Draft changed) {
-        activity.runForeground(() -> editorData(vault.updateDraft(original, changed), null), stored -> {
+        activity.runForeground(() -> editorData(vault.updateDraft(original, changed)), stored -> {
             selection.exit();
             renderDraft(stored);
         });
@@ -585,6 +677,7 @@ final class DraftWorkspace {
         Draft.Block block = draft.blocks().get(index);
         LinearLayout item = panel();
         boolean selecting = selection.active();
+        boolean expanded = reading || block.expanded();
         boolean editing = !reading && !selecting;
         boolean selected = selection.contains(block.id());
         item.setSelected(selected);
@@ -617,20 +710,29 @@ final class DraftWorkspace {
                 }
                 header.addView(activity.toolbarControl("選項", "卡片選項", () -> cardOptions(draft, index)));
             } else {
-                header.addView(activity.text(selected ? "✓ 已選取" : "未選取", 13, accent, true));
+                Button status = activity.toolbarControl(selected ? "✓ 已選取" : "未選取",
+                        selected ? "取消選取卡片" : "選取卡片", () -> toggleSelected(draft, block.id()));
+                status.setTextColor(accent);
+                status.setSelected(selected);
+                header.addView(status);
             }
             item.addView(header);
         }
 
         if (sourceDifferences.contains(block.id())) {
-            TextView hint = activity.text("與來源不同", 12, accent, true);
+            Button hint = activity.toolbarControl("與來源不同", "與來源不同",
+                    () -> showSourceOptions(draft, index));
+            hint.setEnabled(!selecting);
+            hint.setTextSize(12);
+            hint.setTextColor(accent);
+            if (selecting) hint.setAlpha(.6f);
             Drawable icon = activity.getDrawable(R.drawable.ic_source_difference).mutate();
             int size = activity.dp(16);
             icon.setBounds(0, 0, size, size);
             icon.setTint(accent);
             hint.setCompoundDrawablesRelative(icon, null, null, null);
             hint.setCompoundDrawablePadding(activity.dp(4));
-            item.addView(hint, activity.margins(-1, -2, 0, 5));
+            item.addView(hint, activity.margins(-2, -2, 0, 5));
         }
 
         LinearLayout body = activity.column();
@@ -641,8 +743,9 @@ final class DraftWorkspace {
         });
         if (selecting) body.setOnClickListener(view -> toggleSelected(draft, block.id()));
 
-        View content = block.listStyle() == null ? previewBlock(draft, block, cardImages)
-                : ListCards.preview(activity, block.listItems(), block.listStyle(), block.expanded(), editing,
+        View content = block.listStyle() == null ? previewBlock(draft, block, expanded)
+                : ListCards.preview(activity, block.listItems(), block.listStyle(), expanded, editing,
+                        null, selecting ? body::performClick : null,
                         () -> toggleSelected(draft, block.id()),
                         (value, failure) -> replaceBlock(draft, index, value, block.listStyle().format, failure));
         if (content instanceof TextView || content instanceof ImageView) {
@@ -652,12 +755,10 @@ final class DraftWorkspace {
             });
             if (selecting) content.setOnClickListener(view -> toggleSelected(draft, block.id()));
         }
-        if (!block.expanded()) {
+        if (!expanded) {
             if (content instanceof TextView text) {
                 text.setMaxLines(3);
                 text.setEllipsize(TextUtils.TruncateAt.END);
-            } else if (content instanceof ImageView image) {
-                image.setMaxHeight(activity.dp(120));
             }
         }
         body.addView(content, activity.margins(-1, -2, 0, 0));
@@ -674,8 +775,8 @@ final class DraftWorkspace {
                 activity.linkPreviews.bind(slot, block.content(), block.format());
             }
         }
-        if (kind != Draft.Block.Kind.DIVIDER && !selecting) {
-            bindFoldAction(body, content, block, fold, toggleFold);
+        if (kind != Draft.Block.Kind.DIVIDER && editing) {
+            bindFoldAction(content, block, fold);
         }
         return item;
     }
@@ -705,29 +806,26 @@ final class DraftWorkspace {
 
     private void cardOptions(Draft draft, int index) {
         Draft.Block block = draft.blocks().get(index);
-        if (!block.image() && !block.sourceId().isEmpty()) {
-            activity.runForeground(() -> vault.draftSource(draft, index, false),
-                    source -> showCardOptions(draft, index, source));
-        } else {
-            showCardOptions(draft, index, null);
-        }
+        boolean editable = !block.image() && block.kind() != Draft.Block.Kind.DIVIDER;
+        String[] labels = editable ? new String[]{"編輯", "刪除"} : new String[]{"刪除"};
+        activity.show(new AlertDialog.Builder(activity).setTitle("卡片選項")
+                .setItems(labels, (dialog, which) -> {
+                    if (editable && which == 0) editBlock(draft, index);
+                    else removeBlock(draft, index);
+                }).setNegativeButton("取消", null));
     }
 
-    private void showCardOptions(Draft draft, int index, Vault.SourceChange source) {
-        Draft.Block block = draft.blocks().get(index);
-        boolean editable = !block.image() && block.kind() != Draft.Block.Kind.DIVIDER;
-        ArrayList<String> labels = new ArrayList<>();
-        if (editable) labels.add("編輯");
-        if (source != null) labels.add("從剪輯更新");
-        labels.add("刪除");
-        activity.show(new AlertDialog.Builder(activity).setTitle("卡片選項")
-                .setItems(labels.toArray(new String[0]), (dialog, which) -> {
-                    switch (labels.get(which)) {
-                        case "編輯" -> editBlock(draft, index);
-                        case "從剪輯更新" -> compareSource(draft, index, source.requiresVerification());
-                        default -> removeBlock(draft, index);
-                    }
-                }).setNegativeButton("取消", null));
+    private void showSourceOptions(Draft draft, int index) {
+        activity.runForeground(() -> vault.draftSource(draft, index, false), source -> {
+            if (source == null) {
+                activity.toast("來源剪輯目前無法更新。");
+                return;
+            }
+            activity.show(new AlertDialog.Builder(activity).setTitle("與來源不同")
+                    .setItems(new String[]{"從剪輯更新"}, (dialog, which) ->
+                            compareSource(draft, index, source.requiresVerification()))
+                    .setNegativeButton("取消", null));
+        });
     }
 
     private void compareSource(Draft draft, int index, boolean secure) {
@@ -747,7 +845,7 @@ final class DraftWorkspace {
                     activity.show(new AlertDialog.Builder(activity).setTitle("從剪輯更新").setView(scroll)
                             .setNegativeButton("取消", null)
                             .setPositiveButton("更新卡片", (dialog, which) -> activity.runForeground(
-                                    () -> editorData(vault.refreshDraftSource(draft, index, source, secure), null),
+                                    () -> editorData(vault.refreshDraftSource(draft, index, source, secure)),
                                     this::renderDraft)), secure);
                 }));
     }
@@ -760,42 +858,14 @@ final class DraftWorkspace {
         return card;
     }
 
-    private void bindFoldAction(LinearLayout body, View content, Draft.Block block, Button fold, Runnable action) {
-        if (fold != null) fold.setVisibility(View.INVISIBLE);
-        String label = block.expanded() ? "摺疊內文" : "展開內文";
-        Runnable refresh = () -> {
+    private void bindFoldAction(View content, Draft.Block block, Button fold) {
+        fold.setVisibility(View.INVISIBLE);
+        content.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (right - left == oldRight - oldLeft) return;
             boolean foldable = block.expanded() || content instanceof ImageView
                     || (block.listStyle() != null && block.listItems().size() > 3)
                     || exceedsLineLimit(content);
-            if (fold != null) {
-                fold.setVisibility(foldable ? View.VISIBLE : View.INVISIBLE);
-            } else {
-                View.OnClickListener click = foldable ? view -> {
-                    if (activity.canAct()) action.run();
-                } : null;
-                body.setOnClickListener(click);
-                body.setClickable(foldable);
-                body.setFocusable(foldable);
-                if (content instanceof TextView) {
-                    content.setOnClickListener(click);
-                    content.setClickable(foldable);
-                }
-                body.setAccessibilityDelegate(foldable ? new View.AccessibilityDelegate() {
-                    @Override public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
-                        super.onInitializeAccessibilityNodeInfo(host, info);
-                        info.addAction(new AccessibilityNodeInfo.AccessibilityAction(
-                                AccessibilityNodeInfo.ACTION_CLICK, label));
-                    }
-                } : null);
-            }
-        };
-        int[] measuredWidth = {-1};
-        content.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-            int width = right - left;
-            if (measuredWidth[0] != width) {
-                measuredWidth[0] = width;
-                refresh.run();
-            }
+            fold.setVisibility(foldable ? View.VISIBLE : View.INVISIBLE);
         });
     }
 
@@ -819,12 +889,15 @@ final class DraftWorkspace {
     }
 
     private void chooseBlockKind(Draft draft) {
-        var kinds = Arrays.stream(Draft.Block.Kind.values())
-                .filter(kind -> kind != Draft.Block.Kind.NUMBERED && kind != Draft.Block.Kind.BULLETS)
-                .toArray(Draft.Block.Kind[]::new);
+        Draft.Block.Kind[] kinds = {Draft.Block.Kind.TEXT, Draft.Block.Kind.CHECKLIST, Draft.Block.Kind.WEB};
         DraftSheet sheet = new DraftSheet(activity, "新增區塊", null, draft.sensitive());
-        ListView list = pickerCards(kinds.length,
-                index -> kinds[index] == Draft.Block.Kind.CHECKLIST ? "清單" : kinds[index].label,
+        ListView list = pickerCards(() -> kinds.length,
+                index -> switch (kinds[index]) {
+                    case TEXT -> "Markdown";
+                    case CHECKLIST -> "清單";
+                    case WEB -> "網址";
+                    default -> throw new IllegalStateException();
+                },
                 index -> null, index -> false);
         sheet.body.addView(list, new LinearLayout.LayoutParams(-1, -1));
         list.setOnItemClickListener((parent, row, index, id) -> {
@@ -834,19 +907,14 @@ final class DraftWorkspace {
     }
 
     private void addBlock(Draft draft, Draft.Block.Kind kind) {
-        BiConsumer<String, TextFormat> save = (text, format) -> {
-            ArrayList<Draft.Block> blocks = new ArrayList<>(draft.blocks());
-            blocks.add(Draft.Block.text(kind.mime, text, format));
-            update(draft, draft.title(), blocks);
-        };
+        boolean atStart = insertAtStart();
+        BiConsumer<String, TextFormat> save = (text, format) -> saveDraft(draft, draft.withInsertedBlocks(
+                List.of(Draft.Block.text(kind.mime, text, format)), atStart));
         switch (kind) {
-            case DIVIDER -> save.accept("", TextFormat.PLAIN);
             case CHECKLIST -> ListCards.edit(activity, "", Checklist.Style.TASKS, draft.sensitive(),
                     (text, style) -> save.accept(text, style.format));
             case WEB -> activity.editCardUrl("", draft.sensitive(), text -> save.accept(text, TextFormat.URL));
             case TEXT -> editMarkdown(draft, "", TextFormat.MARKDOWN_CARD, Collections.emptyMap(), save);
-            default -> editText(kind.label, kind.hint, "", Vault.MAX_TEXT, kind.multiline,
-                    text -> save.accept(text, TextFormat.PLAIN));
         }
     }
 
@@ -883,7 +951,7 @@ final class DraftWorkspace {
     private void replaceBlock(Draft draft, int index, String content, TextFormat format, Runnable failure) {
         ArrayList<Draft.Block> blocks = new ArrayList<>(draft.blocks());
         blocks.set(index, blocks.get(index).withText(content, format));
-        activity.runForeground(() -> editorData(vault.updateDraft(draft, draft.withContent(draft.title(), blocks)), null),
+        activity.runForeground(() -> editorData(vault.updateDraft(draft, draft.withContent(draft.title(), blocks))),
                 this::renderDraft, failure);
     }
 
@@ -944,6 +1012,7 @@ final class DraftWorkspace {
                         vault.deleteDraft(stored);
                         return vault.drafts();
                     }, drafts -> {
+                        preferences.edit().remove(modeKey(stored)).apply();
                         renderShelf(drafts, "還沒有拼報。");
                         activity.toast("已刪除拼報。");
                     }, null), stored.sensitive());
@@ -955,23 +1024,17 @@ final class DraftWorkspace {
     }
 
     private void saveDraft(Draft original, Draft changed) {
-        activity.runForeground(() -> editorData(vault.updateDraft(original, changed), null), this::renderDraft);
+        activity.runForeground(() -> editorData(vault.updateDraft(original, changed)), this::renderDraft);
     }
 
-    private Map<String, Bitmap> loadImages(Draft draft, Map<String, Bitmap> cached, boolean allowMissing)
-            throws Exception {
+    private Map<String, Bitmap> loadArticleThumbnails(Draft draft) throws Exception {
         Map<String, Bitmap> images = new HashMap<>();
         for (Draft.Block block : draft.blocks()) {
             if (!block.image() || images.containsKey(block.sourceId())) continue;
-            if (cached.containsKey(block.sourceId())) {
-                images.put(block.sourceId(), cached.get(block.sourceId()));
-                continue;
-            }
             byte[] bytes;
             try {
                 bytes = vault.draftImage(draft, block);
             } catch (IOException | GeneralSecurityException error) {
-                if (!allowMissing) throw error;
                 continue;
             }
             try {
@@ -991,18 +1054,16 @@ final class DraftWorkspace {
         return images;
     }
 
-    private View previewBlock(Draft draft, Draft.Block block, Map<String, Bitmap> images) {
+    private View previewBlock(Draft draft, Draft.Block block, boolean expanded) {
         if (!block.image()) return textBlock(block);
-        Bitmap image = images.get(block.sourceId());
-        if (image == null) return activity.text(block.content(), 16, ink, false);
-        ImageView view = CardImages.view(activity, "拼報圖片", image);
+        ImageView view = draftImages.bind(draft, block, vault, expanded);
         if (!selection.active()) view.setOnClickListener(ignored ->
                 activity.openImageViewer(draft.sensitive(), () -> activity.decodeViewImage(vault.draftImage(draft, block))));
         return view;
     }
 
     private void preview(Draft draft) {
-        activity.runForeground(() -> new ArticlePreview(Article.preview(draft), articleImages(draft, cardImages)),
+        activity.runForeground(() -> new ArticlePreview(Article.preview(draft), articleImages(draft)),
                 article -> {
             MarkdownPreview preview = new MarkdownPreview(activity, activity::openLink,
                     (position, checked, complete) -> togglePreviewTask(draft.id(), article.text(),
@@ -1034,16 +1095,16 @@ final class DraftWorkspace {
             complete.accept(true);
             return;
         }
-        activity.run(() -> editorData(vault.updateDraft(draft, changed), null), saved -> {
+        activity.run(() -> editorData(vault.updateDraft(draft, changed)), saved -> {
             if (current == draft) {
-                renderDraft(saved.draft(), null, saved.images(), saved.sourceDifferences(), true);
+                renderDraft(saved.draft(), null, saved.sourceDifferences(), true);
             }
             complete.accept(true);
         }, () -> complete.accept(false));
     }
 
-    private Map<String, byte[]> articleImages(Draft draft, Map<String, Bitmap> cached) throws Exception {
-        Map<String, Bitmap> bitmaps = loadImages(draft, cached, true);
+    private Map<String, byte[]> articleImages(Draft draft) throws Exception {
+        Map<String, Bitmap> bitmaps = loadArticleThumbnails(draft);
         Map<String, String> names = Article.imageNames(draft);
         Map<String, byte[]> result = activity.previewImages(Article.inlineImages(draft));
         for (Map.Entry<String, Bitmap> image : bitmaps.entrySet()) {
@@ -1117,11 +1178,6 @@ final class DraftWorkspace {
 
     private static String displayName(Draft draft) {
         return draft.sensitive() ? draft.title() + " · 私密" : draft.title();
-    }
-
-    private static String clipLabel(Vault.Entry entry) {
-        if (entry.sensitive()) return "私密 · " + entry.displayTitle();
-        return entry.content();
     }
 
     private void editText(String title, String hint, String value, int limit, boolean multiline,

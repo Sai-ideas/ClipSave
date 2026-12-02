@@ -45,7 +45,10 @@ final class Checklist {
     }
 
     static String normalize(String input) {
-        List<Item> items = items(input);
+        return normalize(items(input));
+    }
+
+    static String normalize(List<Item> items) {
         if (items.isEmpty()) throw new IllegalArgumentException("至少輸入一個待辦項目");
         if (items.size() > MAX_ITEMS) {
             throw new IllegalArgumentException("每個待辦清單最多 " + MAX_ITEMS + " 項");
