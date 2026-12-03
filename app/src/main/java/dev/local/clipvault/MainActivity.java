@@ -594,7 +594,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void loadCardPreviews() {
+    void loadCardPreviews() {
         localMedia.checkVisibility();
         linkPreviews.loadVisible();
         cardImages.loadVisible();
@@ -671,7 +671,8 @@ public final class MainActivity extends Activity {
             card.addView(list, margins(-1, -2, 8, 4));
             card.swipeThrough(list);
         } else if (!selecting && entry.media()) {
-            LinearLayout player = localMedia.card(entry, () -> preview(entry), toggle);
+            ImageView thumbnail = !entry.sensitive() && !entry.audio() ? cardImages.bindVideo(entry, vault) : null;
+            LinearLayout player = localMedia.card(entry, thumbnail, () -> preview(entry), toggle);
             player.setTag("attachment-player");
             card.addView(player, margins(-1, -2, 8, 8));
             card.swipeThrough(player);
@@ -1191,6 +1192,15 @@ public final class MainActivity extends Activity {
             toast("文字超過 20,000 個字元。");
             return;
         }
+        if (capture.uri() != null) {
+            runForeground(() -> attachmentInfo(capture.uri(), capture.mime()),
+                    attachment -> confirmCapture(capture, column, attachment));
+        } else {
+            confirmCapture(capture, column, null);
+        }
+    }
+
+    private void confirmCapture(Capture capture, String column, AttachmentInfo attachment) {
         LinearLayout body = dialogBody();
         String message = capture.article() != null && !capture.article().images().isEmpty()
                 ? "將 Markdown 文章與圖片保存到本機加密資料庫。"
@@ -1206,17 +1216,18 @@ public final class MainActivity extends Activity {
                     if (capture.fromSelection()) finish();
                 })
                 .setPositiveButton("儲存", (d, which) -> save(capture, mask.isChecked(),
-                        description.getText().toString(), column)));
+                        description.getText().toString(), column, attachment)));
     }
 
-    private void save(Capture capture, boolean sensitive, String description, String column) {
+    private void save(Capture capture, boolean sensitive, String description, String column,
+                      AttachmentInfo attachment) {
         // A private match reveals that a hidden card exists. Only a verified copy may look for it.
         boolean findDuplicate = !sensitive || capture.allowGeneralCopy();
         String title = sensitive ? description : "";
         run(() -> {
             Vault.CaptureResult saved;
             if (capture.uri() != null) {
-                saved = importAttachment(capture.uri(), capture.mime(), sensitive, title, column, findDuplicate);
+                saved = importAttachment(capture.uri(), attachment, sensitive, title, column, findDuplicate);
             } else if (capture.article() != null) {
                 saved = vault.saveCopiedArticle(capture.article(), sensitive, title, column, findDuplicate);
             } else {
@@ -1274,24 +1285,43 @@ public final class MainActivity extends Activity {
         target.postDelayed(() -> target.setBackground(panel(18)), 2200);
     }
 
-    private Vault.CaptureResult importAttachment(Uri uri, String hint, boolean sensitive, String description,
-                                                 String column, boolean findDuplicate) throws Exception {
+    private record AttachmentInfo(String mime, String name) {}
+
+    private AttachmentInfo attachmentInfo(Uri uri, String hint) throws Vault.Limit {
         if (!isContent(uri)) throw new Vault.Limit("無法讀取此附件。");
         String mime = getContentResolver().getType(uri);
         if (mime == null || mime.equals("application/octet-stream")) mime = hint;
         if (!Vault.supportsImport(mime)) throw new Vault.Limit("請選擇圖片、音訊或影片附件。");
 
         String name = Vault.supportsMedia(mime) ? mime.startsWith("audio/") ? "音訊" : "影片" : "圖片";
-        try (Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME},
+        long size = -1;
+        try (Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE},
                 null, null, null)) {
-            if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) {
-                name = cursor.getString(0).replaceAll("[\\p{Cntrl}/\\\\]", "_").trim();
-                if (name.length() > 180) name = name.substring(0, 180);
-                if (name.isEmpty()) name = "附件";
+            if (cursor != null && cursor.moveToFirst()) {
+                int sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE);
+                if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) size = cursor.getLong(sizeColumn);
+                int nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (nameColumn >= 0 && !cursor.isNull(nameColumn)) {
+                    name = cursor.getString(nameColumn).replaceAll("[\\p{Cntrl}/\\\\]", "_").trim();
+                    if (name.length() > 180) name = name.substring(0, 180);
+                    if (name.isEmpty()) name = "附件";
+                }
             }
         } catch (RuntimeException ignored) {
-            // Some providers support streaming without exposing a display name.
+            // Some providers support streaming without exposing metadata.
         }
+        if (Vault.supportsMedia(mime)) {
+            if (size > Vault.MAX_AV_ATTACHMENT) throw new Vault.Limit("影音附件超過 100 MiB。");
+        } else if (size > Vault.MAX_ATTACHMENT) {
+            throw new Vault.Limit("附件超過 16 MiB。");
+        }
+        return new AttachmentInfo(mime, name);
+    }
+
+    private Vault.CaptureResult importAttachment(Uri uri, AttachmentInfo attachment, boolean sensitive,
+                                                 String description, String column, boolean findDuplicate) throws Exception {
+        String mime = attachment.mime();
+        String name = attachment.name();
         try (InputStream input = getContentResolver().openInputStream(uri)) {
             if (input == null) throw new IOException("Attachment unavailable");
             if (Vault.supportsMedia(mime)) {

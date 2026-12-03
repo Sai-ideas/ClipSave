@@ -481,6 +481,12 @@ final class Vault {
         return mediaReader(entry);
     }
 
+    synchronized EncryptedMedia.Reader videoCoverSource(String id) throws Exception {
+        Entry entry = attachment(id);
+        if (entry.sensitive() || !entry.media() || entry.audio()) throw new IOException("Video cover unavailable");
+        return mediaReader(entry);
+    }
+
     private EncryptedMedia.Reader mediaReader(Entry entry) throws Exception {
         return new EncryptedMedia.Reader(file(entry.id()), key(), entry.id(), entry.bytes());
     }

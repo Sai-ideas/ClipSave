@@ -184,6 +184,20 @@ public final class PinbaoRegression extends Instrumentation {
                 video = vault.saveMedia("video/mp4", publicVideo, input, false, "", null, false).entry();
             }
             fixtures.add(video.id());
+            Vault.Entry fallback;
+            try (var input = getContext().getAssets().open("local-media/black-midpoint.mp4")) {
+                fallback = vault.saveMedia("video/mp4", marker + "-fallback.mp4", input, false, "", null, false).entry();
+            }
+            try {
+                var cover = VideoCover.load(vault, fallback.id());
+                check(cover != null, "a black midpoint falls back to another frame");
+                int pixel = cover.getPixel(cover.getWidth() / 2, cover.getHeight() / 2);
+                cover.recycle();
+                check(Color.green(pixel) > 180 && Color.red(pixel) < 60 && Color.blue(pixel) < 60,
+                        "the 25% frame is chosen before the 75% frame");
+            } finally {
+                vault.deleteClips(Set.of(fallback.id()));
+            }
             Vault.Entry secret;
             try (var input = getContext().getAssets().open("local-media/tone.m4a")) {
                 secret = vault.saveMedia("audio/mp4", privateName, input, true, "", null, false).entry();
@@ -236,6 +250,13 @@ public final class PinbaoRegression extends Instrumentation {
                     && root(ui).findViewWithTag(video.id()) != null && root(ui).findViewWithTag(secret.id()) == null),
                     "attachments filter keeps public audio and video");
 
+            runOnMainSync(() -> {
+                View cover = described(root(ui).findViewWithTag(video.id()), "影片縮圖");
+                cover.requestRectangleOnScreen(new android.graphics.Rect(0, 0, cover.getWidth(), cover.getHeight()), true);
+            });
+            await(() -> onMain(() -> described(root(ui).findViewWithTag(video.id()), "影片縮圖")
+                    instanceof android.widget.ImageView cover && cover.getDrawable() != null),
+                    "visible video shows an offline thumbnail");
             playLocal(ui, audio.id(), "播放本機音訊");
             await(() -> onMain(() -> action(ui, "暫停播放") != null), "MP3 starts inline");
             onMain(() -> action(ui, "暫停播放").performClick());
@@ -274,6 +295,18 @@ public final class PinbaoRegression extends Instrumentation {
             fixtures.remove(audio.id());
             var vaultDir = new java.io.File(getTargetContext().getNoBackupFilesDir(), "vault");
             check(!new java.io.File(vaultDir, audio.id() + ".blob").exists(), "purge deletes the encrypted media file");
+            try (var file = resolver.openFileDescriptor(audioFile, "rw")) {
+                android.system.Os.ftruncate(file.getFileDescriptor(), Vault.MAX_AV_ATTACHMENT + 1L);
+            }
+            var preflight = MainActivity.class.getDeclaredMethod("attachmentInfo", android.net.Uri.class, String.class);
+            preflight.setAccessible(true);
+            try {
+                preflight.invoke(ui, audioFile, null);
+                throw new AssertionError("known oversized files must fail at metadata preflight");
+            } catch (java.lang.reflect.InvocationTargetException error) {
+                check(error.getCause() instanceof Vault.Limit limit && limit.getMessage().contains("100 MiB"),
+                        "preflight reports the size limit before reading media bytes");
+            }
         } finally {
             if (screen != null) runOnMainSync(screen::finish);
             if (!fixtures.isEmpty()) vault.deleteClips(Set.copyOf(fixtures));

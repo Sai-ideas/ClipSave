@@ -55,6 +55,13 @@ final class CardImages {
         return image;
     }
 
+    ImageView bindVideo(Vault.Entry entry, Vault vault) {
+        ImageView image = view(activity, "影片縮圖", cache.get(entry.id()));
+        image.setImportantForAccessibility(ImageView.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        cards.add(new Target(entry.id(), image, 0, (width, height) -> VideoCover.load(vault, entry.id())));
+        return image;
+    }
+
     ImageView bind(Draft draft, Draft.Block block, Vault vault, boolean expanded) {
         ImageView image = view(activity, "拼報圖片", null);
         int heightLimit = expanded ? Math.min(activity.dp(560), activity.getResources().getDisplayMetrics().heightPixels)
@@ -121,7 +128,10 @@ final class CardImages {
             }
             Bitmap thumbnail = result;
             activity.runOnUiThread(() -> {
-                if (generation != version || activity.isDestroyed()) return;
+                if (generation != version || activity.isDestroyed()) {
+                    if (thumbnail != null) thumbnail.recycle();
+                    return;
+                }
                 pending = null;
                 if (thumbnail == null) {
                     unavailable.add(key);

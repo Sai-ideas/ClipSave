@@ -8,10 +8,13 @@ import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
+import android.view.Gravity;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
 import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
@@ -35,20 +38,34 @@ final class LocalMediaCards {
         audio = activity.getSystemService(AudioManager.class);
     }
 
-    LinearLayout card(Vault.Entry entry, Runnable authorize, Runnable select) {
+    LinearLayout card(Vault.Entry entry, ImageView thumbnail, Runnable authorize, Runnable select) {
         LinearLayout slot = activity.column();
         int accent = activity.getColor(R.color.vault_accent);
-        Button launch = activity.toolbarControl(entry.sensitive() ? "內容已隱藏"
-                        : entry.audio() ? "播放音訊" : "播放影片",
-                entry.sensitive() ? "私密剪輯，查看需要驗證" : entry.audio() ? "播放本機音訊" : "播放本機影片",
-                authorize);
-        launch.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
-        if (!entry.sensitive()) launch.setTextColor(accent);
+        Button launch;
+        if (thumbnail == null) {
+            launch = activity.toolbarControl(entry.sensitive() ? "內容已隱藏" : "播放音訊",
+                    entry.sensitive() ? "私密剪輯，查看需要驗證" : "播放本機音訊", authorize);
+            launch.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            if (!entry.sensitive()) launch.setTextColor(accent);
+            slot.addView(launch, new LinearLayout.LayoutParams(-1, -2));
+        } else {
+            FrameLayout cover = new FrameLayout(activity);
+            cover.setBackgroundColor(activity.getColor(R.color.vault_surface_soft));
+            cover.addView(thumbnail, new FrameLayout.LayoutParams(-1, -1));
+            launch = activity.button("▶  播放影片", accent, activity.getColor(R.color.vault_on_accent), authorize);
+            launch.setContentDescription("播放本機影片");
+            cover.addView(launch, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+            cover.setOnClickListener(view -> { if (activity.canAct()) authorize.run(); });
+            cover.setOnLongClickListener(view -> {
+                select.run();
+                return true;
+            });
+            slot.addView(cover, new LinearLayout.LayoutParams(-1, activity.dp(144)));
+        }
         launch.setOnLongClickListener(view -> {
             select.run();
             return true;
         });
-        slot.addView(launch, new LinearLayout.LayoutParams(-1, -2));
         slot.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override public void onViewAttachedToWindow(View view) {}
 
@@ -350,6 +367,7 @@ final class LocalMediaCards {
             if (surface != null) surface.release();
             slot.removeView(controls);
             slot.getChildAt(0).setVisibility(View.VISIBLE);
+            slot.post(activity::loadCardPreviews);
         }
     }
 }
