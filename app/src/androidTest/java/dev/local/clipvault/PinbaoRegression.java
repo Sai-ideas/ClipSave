@@ -163,6 +163,7 @@ public final class PinbaoRegression extends Instrumentation {
     private void localAttachments(Vault vault, String marker) throws Exception {
         attachmentPreflight();
         encryptedMediaRecords();
+        consolidateLegacyFiles();
         sharedPinbaoFiles(vault, marker);
         var resolver = getTargetContext().getContentResolver();
         String audioName = "播放驗收-" + marker + ".mp3";
@@ -279,8 +280,20 @@ public final class PinbaoRegression extends Instrumentation {
             check(onMain(() -> action(ui, "停止播放") == null), "back stops playback before leaving");
             playLocal(ui, audio.id(), "播放本機音訊");
             await(() -> onMain(() -> action(ui, "暫停播放") != null), "play again");
-            onMain(() -> action(ui, "拼報").performClick());
-            check(onMain(() -> action(ui, "停止播放") == null), "leaving the clip screen releases the player");
+            Draft created = vault.createDraft("附件播放器 " + marker);
+            try {
+                vault.addDraftClips(created.id(), List.of(video.id()), false);
+                onMain(() -> action(ui, "拼報").performClick());
+                check(onMain(() -> action(ui, "停止播放") == null), "leaving the clip screen releases the player");
+                await(() -> onMain(() -> ui.canAct() && named(root(ui), created.title()) != null), "media draft on shelf");
+                onMain(() -> button((View) named(root(ui), created.title()).getParent(), "開啟").performClick());
+                await(() -> onMain(() -> ui.canAct() && action(ui, "播放本機影片") != null), "Pinbao video playback entry");
+                onMain(() -> action(ui, "播放本機影片").performClick());
+                await(() -> onMain(() -> action(ui, "暫停播放") != null), "local film plays inside Pinbao");
+                onMain(() -> action(ui, "停止播放").performClick());
+            } finally {
+                vault.deleteDraft(vault.draft(created.id()));
+            }
 
             vault.trashClips(Set.of(audio.id()), false);
             try {
@@ -301,6 +314,60 @@ public final class PinbaoRegression extends Instrumentation {
             if (screen != null) runOnMainSync(screen::finish);
             if (!fixtures.isEmpty()) vault.deleteClips(Set.copyOf(fixtures));
             resolver.delete(audioFile, null, null);
+        }
+    }
+
+    private void consolidateLegacyFiles() throws Exception {
+        var dir = java.nio.file.Files.createTempDirectory(getTargetContext().getCacheDir().toPath(), "legacy-files-");
+        try {
+            var context = new android.content.ContextWrapper(getTargetContext()) {
+                @Override public java.io.File getNoBackupFilesDir() { return dir.toFile(); }
+            };
+            var constructor = Vault.class.getDeclaredConstructor(android.content.Context.class);
+            constructor.setAccessible(true);
+            Vault old = constructor.newInstance(context);
+            var encrypt = Vault.class.getDeclaredMethod("encrypt", byte[].class, String.class);
+            encrypt.setAccessible(true);
+            var folder = java.nio.file.Files.createDirectory(dir.resolve("vault"));
+            byte[] image = {1, 2, 3, 4};
+            String firstId = UUID.randomUUID().toString();
+            String secondId = UUID.randomUUID().toString();
+            var first = new Vault.Entry(firstId, "image/png", "first.png", 1, image.length, false, false,
+                    false, "", "", "", TextFormat.PLAIN);
+            var second = new Vault.Entry(secondId, "image/png", "second.png", 2, image.length, false, false,
+                    true, "", "", "", TextFormat.PLAIN);
+            for (String id : List.of(firstId, secondId)) {
+                java.nio.file.Files.write(folder.resolve(id + ".blob"), (byte[]) encrypt.invoke(old, image, id));
+            }
+            var firstRow = first.toJson();
+            var secondRow = second.toJson();
+            firstRow.remove("attachmentId");
+            secondRow.remove("attachmentId");
+            Draft draft = new Draft(UUID.randomUUID().toString(), "舊圖片", List.of(Draft.Block.fromClip(second)),
+                    3, false, List.of());
+            JSONObject legacyDraft = draft.toJson();
+            legacyDraft.getJSONArray("blocks").getJSONObject(0).remove("attachmentId");
+            byte[] index = new JSONObject().put("retention", 0)
+                    .put("entries", new JSONArray().put(firstRow).put(secondRow))
+                    .put("drafts", new JSONArray().put(legacyDraft)).toString().getBytes(StandardCharsets.UTF_8);
+            java.nio.file.Files.write(folder.resolve("index.enc"), (byte[]) encrypt.invoke(old, index, "index.v1"));
+
+            Vault migrated = constructor.newInstance(context);
+            check(firstId.equals(migrated.entry(secondId).attachmentId())
+                            && java.nio.file.Files.notExists(folder.resolve(secondId + ".blob")),
+                    "legacy copies consolidate before the redundant file is removed");
+            Draft updated = migrated.draft(draft.id());
+            check(updated.sensitive() && updated.blocks().get(0).sourceId().equals(secondId)
+                            && Arrays.equals(migrated.draftImage(updated, updated.blocks().get(0)), image),
+                    "migration preserves source identity, privacy and readable content");
+            Vault reopened = constructor.newInstance(context);
+            check(Arrays.equals(reopened.attachmentData(secondId), image), "migrated reference survives restarting");
+        } finally {
+            try (var files = java.nio.file.Files.walk(dir)) {
+                for (var path : files.sorted(java.util.Comparator.reverseOrder()).toArray(java.nio.file.Path[]::new)) {
+                    java.nio.file.Files.delete(path);
+                }
+            }
         }
     }
 
@@ -878,6 +945,7 @@ public final class PinbaoRegression extends Instrumentation {
             check(onMain(() -> named(root(ui), "已選 0 張") != null), "group deselection clears all members");
             onMain(() -> action(ui, "管理串聯，未選，選取整組").performClick());
             onMain(() -> action(ui, "刪除選取卡片").performClick());
+            await(() -> onMain(() -> dialog(ui) != null), "Pinbao batch deletion confirmation");
             onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
             await(() -> onMain(() -> ui.canAct() && action(ui, "退出多選") == null), "Pinbao batch deletion finishes");
             check(vault.draft(draft.id()).blocks().isEmpty() && vault.entry(keep.id()) != null,
