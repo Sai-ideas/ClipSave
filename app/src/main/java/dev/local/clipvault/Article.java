@@ -76,21 +76,27 @@ final class Article {
 
     static Preview preview(Draft draft) {
         ArrayList<BlockRange> ranges = new ArrayList<>();
-        return new Preview(render(draft, ranges::add), ranges);
+        return new Preview(render(draft, ranges::add, false), ranges);
     }
 
     static String render(Draft draft) {
-        return render(draft, null);
+        return render(draft, null, true);
     }
 
-    private static String render(Draft draft, Consumer<BlockRange> taskRange) {
+    private static String render(Draft draft, Consumer<BlockRange> taskRange, boolean includeMediaFiles) {
         StringBuilder result = new StringBuilder("# ").append(escapeLiteral(draft.title()));
-        Map<String, String> names = imageNames(draft);
+        Map<String, String> names = attachmentNames(draft);
         for (int index = 0; index < draft.blocks().size(); index++) {
             Draft.Block block = draft.blocks().get(index);
             result.append("\n\n");
             if (block.image()) {
-                result.append("![圖片](").append(names.get(block.sourceId())).append(')');
+                result.append("![圖片](").append(names.get(block.attachmentId())).append(')');
+            } else if (block.media()) {
+                result.append(escapeLiteral(block.content()));
+                if (includeMediaFiles) {
+                    result.append(" ([下載").append(block.audio() ? "音訊" : "影片").append("](")
+                            .append(names.get(block.attachmentId())).append("))");
+                }
             } else {
                 int start = result.length();
                 result.append(formatText(block, true));
@@ -113,9 +119,9 @@ final class Article {
         Map<String, String> names = imageNames(draft);
         Map<String, Vault.ImageRef> images = inlineImages(draft);
         for (Draft.Block block : draft.blocks()) {
-            if (block.image()) images.put(names.get(block.sourceId()), new Vault.ImageRef(block.sourceId(), block.bytes()));
+            if (block.image()) images.put(names.get(block.attachmentId()), new Vault.ImageRef(block.attachmentId(), block.bytes()));
         }
-        return new Copied(exportMarkdown(draft), Vault.ImageRef.immutable(images));
+        return new Copied(linkProse(render(draft, null, false)), Vault.ImageRef.immutable(images));
     }
 
     static Map<String, Vault.ImageRef> inlineImages(Draft draft) {
@@ -304,47 +310,103 @@ final class Article {
     }
 
     static void writeZip(Vault vault, Draft draft, OutputStream destination) throws Exception {
-        HashMap<String, String> names = imageNames(draft);
+        Map<String, String> names = attachmentNames(draft);
+        Map<String, String> rewrites = new HashMap<>();
+        Map<String, Vault.ImageRef> inline = inlineImages(draft);
+        for (var image : inline.entrySet()) {
+            String canonical = names.computeIfAbsent(image.getValue().id(), ignored -> image.getKey());
+            if (!canonical.equals(image.getKey())) rewrites.put(image.getKey(), canonical);
+        }
+        String markdown = rewriteImagePaths(exportMarkdown(draft), rewrites);
         HashSet<String> written = new HashSet<>();
         try (ZipOutputStream zip = new ZipOutputStream(destination)) {
-            write(zip, "article.md", exportMarkdown(draft).getBytes(StandardCharsets.UTF_8));
+            write(zip, "article.md", markdown.getBytes(StandardCharsets.UTF_8));
             for (Draft.Block block : draft.blocks()) {
-                if (!block.image()) continue;
-                String path = names.get(block.sourceId());
+                if (!block.attachment()) continue;
+                String path = names.get(block.attachmentId());
                 if (!written.add(path)) continue;
-                byte[] bytes = vault.draftImage(draft, block);
+                if (block.media()) {
+                    try (var reader = vault.draftMedia(draft, block)) {
+                        zip.putNextEntry(new ZipEntry(path));
+                        byte[] buffer = new byte[64 * 1024];
+                        try {
+                            long offset = 0;
+                            for (int count; (count = reader.readAt(offset, buffer, 0, buffer.length)) != -1;) {
+                                zip.write(buffer, 0, count);
+                                offset += count;
+                            }
+                        } finally {
+                            Arrays.fill(buffer, (byte) 0);
+                        }
+                        zip.closeEntry();
+                    }
+                } else {
+                    byte[] bytes = vault.draftImage(draft, block);
+                    try {
+                        write(zip, path, bytes);
+                    } finally {
+                        Arrays.fill(bytes, (byte) 0);
+                    }
+                }
+            }
+            for (var image : inline.values()) {
+                String path = names.get(image.id());
+                if (!written.add(path)) continue;
+                byte[] bytes = vault.inlineImage(image);
                 try {
                     write(zip, path, bytes);
                 } finally {
                     Arrays.fill(bytes, (byte) 0);
                 }
             }
-            for (var image : inlineImages(draft).entrySet()) {
-                if (!written.add(image.getKey())) continue;
-                byte[] bytes = vault.inlineImage(image.getValue());
-                try {
-                    write(zip, image.getKey(), bytes);
-                } finally {
-                    Arrays.fill(bytes, (byte) 0);
-                }
-            }
         }
     }
 
+    private static String rewriteImagePaths(String markdown, Map<String, String> rewrites) {
+        if (rewrites.isEmpty()) return markdown;
+        StringBuilder result = new StringBuilder(markdown);
+        ArrayList<Image> images = new ArrayList<>();
+        for (Node node = SOURCE_PARSER.parse(markdown); node != null; node = nextNode(node)) {
+            if (node instanceof Image image && rewrites.containsKey(image.getDestination())
+                    && !image.getSourceSpans().isEmpty()) images.add(image);
+        }
+        Collections.reverse(images);
+        for (Image image : images) {
+            List<SourceSpan> spans = image.getSourceSpans();
+            int start = spans.get(0).getInputIndex();
+            SourceSpan last = spans.get(spans.size() - 1);
+            int end = last.getInputIndex() + last.getLength();
+            if (start < 0 || end > result.length()) continue;
+            String original = markdown.substring(start, end);
+            int labelEnd = original.lastIndexOf("](");
+            if (labelEnd < 0) labelEnd = original.indexOf(']');
+            String label = labelEnd < 0 ? "圖片" : original.substring(2, labelEnd);
+            String title = image.getTitle();
+            result.replace(start, end, "![" + label + "](" + rewrites.get(image.getDestination())
+                    + (title == null ? "" : " \"" + title.replace("\\", "\\\\").replace("\"", "\\\"") + "\"") + ")");
+        }
+        return result.toString();
+    }
+
     static HashMap<String, String> imageNames(Draft draft) {
-        HashMap<String, String> names = new HashMap<>();
+        HashMap<String, String> images = attachmentNames(draft);
+        for (Draft.Block block : draft.blocks()) if (block.media()) images.remove(block.attachmentId());
+        return images;
+    }
+
+    private static HashMap<String, String> attachmentNames(Draft draft) {
+        HashMap<String, String> names = new LinkedHashMap<>();
         for (Draft.Block block : draft.blocks()) {
-            if (block.image() && !names.containsKey(block.sourceId())) {
-                names.put(block.sourceId(), imageName(block));
-            }
+            if (block.attachment()) names.computeIfAbsent(block.attachmentId(), ignored -> attachmentName(block));
         }
         return names;
     }
 
-    private static String imageName(Draft.Block block) {
+    private static String attachmentName(Draft.Block block) {
         String extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(block.mime());
-        if (extension == null || !extension.matches("[a-z0-9]+")) extension = "img";
-        return "images/" + block.sourceId() + "." + extension;
+        if (block.mime().equals("audio/mp4") || block.mime().equals("audio/x-m4a")) extension = "m4a";
+        if (extension == null || !extension.matches("[a-z0-9]+")) extension = block.image() ? "img" : "bin";
+        return (block.image() ? "images/" : "attachments/") + block.attachmentId() + "." + extension;
     }
 
     private static void write(ZipOutputStream zip, String name, byte[] bytes) throws Exception {

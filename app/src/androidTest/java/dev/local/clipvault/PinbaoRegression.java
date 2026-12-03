@@ -163,6 +163,7 @@ public final class PinbaoRegression extends Instrumentation {
     private void localAttachments(Vault vault, String marker) throws Exception {
         attachmentPreflight();
         encryptedMediaRecords();
+        sharedPinbaoFiles(vault, marker);
         var resolver = getTargetContext().getContentResolver();
         String audioName = "播放驗收-" + marker + ".mp3";
         var values = new android.content.ContentValues();
@@ -204,7 +205,7 @@ public final class PinbaoRegression extends Instrumentation {
                 secret = vault.saveMedia("audio/mp4", privateName, input, true, "", null, false).entry();
             }
             fixtures.add(secret.id());
-            check(!video.canAddToPinbao() && !secret.canAddToPinbao(), "local media stays outside Pinbao");
+            check(video.canAddToPinbao() && secret.canAddToPinbao(), "local media is available to Pinbao");
             screen = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             MainActivity ui = screen;
@@ -300,6 +301,68 @@ public final class PinbaoRegression extends Instrumentation {
             if (screen != null) runOnMainSync(screen::finish);
             if (!fixtures.isEmpty()) vault.deleteClips(Set.copyOf(fixtures));
             resolver.delete(audioFile, null, null);
+        }
+    }
+
+    private void sharedPinbaoFiles(Vault vault, String marker) throws Exception {
+        byte[] payload;
+        try (var input = getContext().getAssets().open("local-media/blue.mp4")) {
+            byte[] video = readBytes(input);
+            byte[] identity = marker.getBytes(StandardCharsets.US_ASCII);
+            payload = java.nio.ByteBuffer.allocate(video.length + 8 + identity.length)
+                    .put(video).putInt(8 + identity.length).putInt(0x66726565).put(identity).array();
+        }
+        Vault.Entry original = vault.saveMedia("video/mp4", "source.mp4",
+                new java.io.ByteArrayInputStream(payload), false, "", null, false).entry();
+        Vault.Entry copy = vault.saveMedia("video/mp4", "different-name.mp4",
+                new java.io.ByteArrayInputStream(payload), true, "", null, true).entry();
+        String firstId = vault.createDraft("附件甲 " + marker).id();
+        String secondId = vault.createDraft("附件乙 " + marker).id();
+        var mediaFile = new java.io.File(getTargetContext().getNoBackupFilesDir(),
+                "vault/" + original.attachmentId() + ".blob");
+        try {
+            check(!original.id().equals(copy.id()) && original.attachmentId().equals(copy.attachmentId())
+                    && copy.sensitive() && !original.sensitive(), "card identity and privacy are independent of the file");
+            check(Vault.Entry.fromJson(copy.toJson()).equals(copy), "shared references survive storage");
+            Draft first = vault.addDraftClips(firstId, List.of(original.id(), original.id()), false);
+            Draft second = vault.addDraftClips(secondId, List.of(copy.id()), true);
+            check(first.blocks().size() == 2 && first.blocks().get(0).attachmentId().equals(copy.attachmentId())
+                    && !first.sensitive() && second.sensitive(), "both drafts share one file and preserve their privacy");
+            vault.trashClips(Set.of(original.id(), copy.id()), true);
+            check(vault.lastAttachments(Set.of(original.id(), copy.id()), null, null).isEmpty(),
+                    "purging sources leaves both draft references");
+            vault.purgeClips(Set.of(original.id(), copy.id()), true, Set.of());
+            try (var reader = vault.draftMedia(first, first.blocks().get(0))) {
+                check(reader.getSize() == original.bytes(), "original remains readable from a draft after purge");
+            }
+            var archive = new java.io.ByteArrayOutputStream();
+            Article.writeZip(vault, first, archive);
+            try (var zip = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(archive.toByteArray()))) {
+                check(zip.getNextEntry().getName().equals("article.md"), "archive includes the Markdown article");
+                String markdown = new String(readBytes(zip), StandardCharsets.UTF_8);
+                String path = zip.getNextEntry().getName();
+                check(path.startsWith("attachments/") && markdown.indexOf(path) != markdown.lastIndexOf(path),
+                        "both relative links refer to a single archive entry");
+                check(Arrays.equals(readBytes(zip), payload) && zip.getNextEntry() == null,
+                        "the ZIP contains one exact media payload");
+            }
+            check(vault.lastAttachments(Set.of(), first, null).isEmpty(), "second article still owns the media");
+            vault.deleteDraft(first, Set.of());
+            check(vault.lastAttachments(Set.of(), second, null).equals(Set.of(copy.attachmentId())),
+                    "last reference requires file deletion confirmation");
+            try {
+                vault.deleteDraft(second, Set.of());
+                throw new AssertionError("file would be lost without confirmation");
+            } catch (Vault.Limit expected) {
+                check(mediaFile.exists() && vault.draft(secondId).equals(second), "unconfirmed deletion keeps both");
+            }
+            vault.deleteDraft(second, Set.of(copy.attachmentId()));
+            check(!mediaFile.exists(), "confirmed last-reference deletion frees the encrypted file");
+        } finally {
+            vault.deleteClips(Set.of(original.id(), copy.id()));
+            for (Draft draft : vault.drafts()) {
+                if (draft.id().equals(firstId) || draft.id().equals(secondId)) vault.deleteDraft(draft);
+            }
         }
     }
 
@@ -2097,6 +2160,7 @@ public final class PinbaoRegression extends Instrumentation {
             onMain(() -> body(activity, "排序項目 0").performLongClick());
             onMain(() -> body(activity, "排序項目 1").performClick());
             onMain(() -> action(activity, "刪除選取卡片").performClick());
+            await(() -> onMain(() -> dialog(activity) != null), "Pinbao deletion confirmation");
             runOnMainSync(() -> dialog(activity).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
             await(() -> storedOrder(vault, draft.id(), blocks.get(2), blocks.get(3)) && onMain(activity::canAct),
                     "batch delete removes only selected cards");

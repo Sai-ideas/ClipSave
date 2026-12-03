@@ -9,7 +9,11 @@ final class VideoCover {
     private VideoCover() {}
 
     static Bitmap load(Vault vault, String id) throws Exception {
-        try (EncryptedMedia.Reader source = vault.videoCoverSource(id)) {
+        return load(vault.videoCoverSource(id));
+    }
+
+    static Bitmap load(EncryptedMedia.Reader source) throws Exception {
+        try (source) {
             MediaMetadataRetriever retriever = new MediaMetadataRetriever();
             try {
                 retriever.setDataSource(source);

@@ -21,6 +21,7 @@ import android.widget.TextView;
 
 import java.io.IOException;
 import java.util.Locale;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -39,14 +40,20 @@ final class LocalMediaCards {
     }
 
     LinearLayout card(Vault.Entry entry, ImageView thumbnail, Runnable authorize, Runnable select) {
+        return card(entry.audio(), entry.sensitive(), thumbnail, 144, slot -> authorize.run(), select);
+    }
+
+    LinearLayout card(boolean audioOnly, boolean masked, ImageView thumbnail, int coverHeight,
+                      java.util.function.Consumer<LinearLayout> play, Runnable select) {
         LinearLayout slot = activity.column();
+        Runnable authorize = () -> play.accept(slot);
         int accent = activity.getColor(R.color.vault_accent);
         Button launch;
         if (thumbnail == null) {
-            launch = activity.toolbarControl(entry.sensitive() ? "內容已隱藏" : "播放音訊",
-                    entry.sensitive() ? "私密剪輯，查看需要驗證" : "播放本機音訊", authorize);
+            launch = activity.toolbarControl(masked ? "內容已隱藏" : audioOnly ? "播放音訊" : "播放影片",
+                    masked ? "私密剪輯，查看需要驗證" : audioOnly ? "播放本機音訊" : "播放本機影片", authorize);
             launch.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            if (!entry.sensitive()) launch.setTextColor(accent);
+            if (!masked) launch.setTextColor(accent);
             slot.addView(launch, new LinearLayout.LayoutParams(-1, -2));
         } else {
             FrameLayout cover = new FrameLayout(activity);
@@ -60,7 +67,7 @@ final class LocalMediaCards {
                 select.run();
                 return true;
             });
-            slot.addView(cover, new LinearLayout.LayoutParams(-1, activity.dp(144)));
+            slot.addView(cover, new LinearLayout.LayoutParams(-1, activity.dp(coverHeight)));
         }
         launch.setOnLongClickListener(view -> {
             select.run();
@@ -77,11 +84,15 @@ final class LocalMediaCards {
     }
 
     void play(LinearLayout slot, Vault.Entry entry, Vault vault) {
+        play(slot, entry.id(), entry.audio(), () -> vault.mediaReader(entry.id()));
+    }
+
+    void play(LinearLayout slot, String id, boolean audioOnly, Callable<EncryptedMedia.Reader> open) {
         if (!activity.canAct() || !slot.isAttachedToWindow()) return;
         if (!slot.getGlobalVisibleRect(new Rect())) return;
         stop();
         activity.linkPreviews.stopPlaying();
-        Session session = new Session(slot, entry);
+        Session session = new Session(slot, id, audioOnly);
         active = session;
         session.show();
         OPEN.execute(() -> {
@@ -89,7 +100,7 @@ final class LocalMediaCards {
             EncryptedMedia.Reader source = null;
             MediaPlayer prepared = null;
             try {
-                source = vault.mediaReader(entry.id());
+                source = open.call();
                 if (!session.stopped) {
                     prepared = new MediaPlayer();
                     prepared.setDataSource(source);
@@ -118,7 +129,7 @@ final class LocalMediaCards {
     }
 
     boolean hasControls(String clipId) {
-        return active != null && active.entry.id().equals(clipId);
+        return active != null && active.id.equals(clipId);
     }
 
     void stop(String clipId) {
@@ -157,7 +168,7 @@ final class LocalMediaCards {
 
     private final class Session implements TextureView.SurfaceTextureListener {
         final LinearLayout slot;
-        final Vault.Entry entry;
+        final String id;
         final LinearLayout controls;
         final Button toggle;
         final SeekBar seek;
@@ -177,9 +188,9 @@ final class LocalMediaCards {
         int videoWidth;
         int videoHeight;
 
-        Session(LinearLayout slot, Vault.Entry entry) {
+        Session(LinearLayout slot, String id, boolean audioOnly) {
             this.slot = slot;
-            this.entry = entry;
+            this.id = id;
             controls = activity.column();
             toggle = activity.toolbarControl("播放", "播放附件", this::toggle);
             toggle.setEnabled(false);
@@ -192,7 +203,7 @@ final class LocalMediaCards {
                     .setOnAudioFocusChangeListener(change -> {
                         if (change < 0 && active == this) stop();
                     }).build();
-            video = entry.audio() ? null : new TextureView(activity);
+            video = audioOnly ? null : new TextureView(activity);
         }
 
         void show() {
@@ -367,7 +378,7 @@ final class LocalMediaCards {
             if (surface != null) surface.release();
             slot.removeView(controls);
             slot.getChildAt(0).setVisibility(View.VISIBLE);
-            slot.post(activity::loadCardPreviews);
+            slot.post(activity::reloadVisiblePreviews);
         }
     }
 }

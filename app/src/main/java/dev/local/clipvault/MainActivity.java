@@ -595,6 +595,11 @@ public final class MainActivity extends Activity {
         }
     }
 
+    void reloadVisiblePreviews() {
+        if (workspace.active()) workspace.loadVisiblePreviews();
+        else loadCardPreviews();
+    }
+
     void loadCardPreviews() {
         localMedia.checkVisibility();
         linkPreviews.loadVisible();
@@ -730,7 +735,7 @@ public final class MainActivity extends Activity {
             add.setContentDescription("加入拼報");
             actions.addView(add);
         }
-        Button protect = actionButton("私密", R.drawable.ic_lock, () -> protectEntry(entry));
+        Button protect = actionButton("私密", entry.sensitive() ? R.drawable.ic_lock : R.drawable.ic_unlock, () -> protectEntry(entry));
         protect.setEnabled(!entry.sensitive());
         protect.setSelected(entry.sensitive());
         protect.setContentDescription(entry.sensitive() ? "已設為私密" : "設為私密");
@@ -907,12 +912,18 @@ public final class MainActivity extends Activity {
     }
 
     private void confirmPurge(Set<String> ids, boolean secure) {
-        confirm("永久刪除剪輯", "永久刪除這 " + ids.size() + " 張剪輯？刪除後無法還原。",
-                "永久刪除", () -> authorize(secure, "驗證後永久刪除私密剪輯",
-                        () -> mutate(() -> {
-                            vault.purgeClips(ids, secure);
-                            return null;
-                        }, "已永久刪除剪輯", this::openTrash)), secure);
+        runForeground(() -> vault.lastAttachments(ids, null, null), files ->
+                confirm("永久刪除剪輯", "永久刪除這 " + ids.size() + " 張剪輯？刪除後無法還原。"
+                                + attachmentDeletionNotice(files),
+                        "永久刪除", () -> authorize(secure, "驗證後永久刪除私密剪輯",
+                                () -> mutate(() -> {
+                                    vault.purgeClips(ids, secure, files);
+                                    return null;
+                                }, "已永久刪除剪輯", this::openTrash)), secure));
+    }
+
+    static String attachmentDeletionNotice(Set<String> files) {
+        return files.isEmpty() ? "" : "\n\n這是 " + files.size() + " 份附件的最後引用，確認後會一併永久刪除原檔。";
     }
 
     private Button pinAction(Vault.Entry entry) {
