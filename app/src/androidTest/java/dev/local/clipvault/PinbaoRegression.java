@@ -161,6 +161,7 @@ public final class PinbaoRegression extends Instrumentation {
     }
 
     private void localAttachments(Vault vault, String marker) throws Exception {
+        attachmentPreflight();
         encryptedMediaRecords();
         var resolver = getTargetContext().getContentResolver();
         String audioName = "播放驗收-" + marker + ".mp3";
@@ -295,18 +296,6 @@ public final class PinbaoRegression extends Instrumentation {
             fixtures.remove(audio.id());
             var vaultDir = new java.io.File(getTargetContext().getNoBackupFilesDir(), "vault");
             check(!new java.io.File(vaultDir, audio.id() + ".blob").exists(), "purge deletes the encrypted media file");
-            try (var file = resolver.openFileDescriptor(audioFile, "rw")) {
-                android.system.Os.ftruncate(file.getFileDescriptor(), Vault.MAX_AV_ATTACHMENT + 1L);
-            }
-            var preflight = MainActivity.class.getDeclaredMethod("attachmentInfo", android.net.Uri.class, String.class);
-            preflight.setAccessible(true);
-            try {
-                preflight.invoke(ui, audioFile, null);
-                throw new AssertionError("known oversized files must fail at metadata preflight");
-            } catch (java.lang.reflect.InvocationTargetException error) {
-                check(error.getCause() instanceof Vault.Limit limit && limit.getMessage().contains("100 MiB"),
-                        "preflight reports the size limit before reading media bytes");
-            }
         } finally {
             if (screen != null) runOnMainSync(screen::finish);
             if (!fixtures.isEmpty()) vault.deleteClips(Set.copyOf(fixtures));
@@ -314,13 +303,63 @@ public final class PinbaoRegression extends Instrumentation {
         }
     }
 
+    private static void attachmentPreflight() throws Exception {
+        long[] reportedSize = {Vault.MAX_AV_ATTACHMENT + 1L};
+        var provider = new android.content.ContentProvider() {
+            @Override public boolean onCreate() { return true; }
+
+            @Override public String getType(android.net.Uri uri) { return "video/mp4"; }
+
+            @Override public android.database.Cursor query(android.net.Uri uri, String[] columns, String selection,
+                                                            String[] args, String order) {
+                var cursor = new android.database.MatrixCursor(columns);
+                cursor.addRow(new Object[]{"選取的影片.mp4", reportedSize[0] < 0 ? null : reportedSize[0]});
+                return cursor;
+            }
+
+            @Override public android.os.ParcelFileDescriptor openFile(android.net.Uri uri, String mode) {
+                throw new AssertionError("preflight must never open the content stream");
+            }
+
+            @Override public android.net.Uri insert(android.net.Uri uri, android.content.ContentValues values) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override public int delete(android.net.Uri uri, String selection, String[] args) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override public int update(android.net.Uri uri, android.content.ContentValues values,
+                                        String selection, String[] args) {
+                throw new UnsupportedOperationException();
+            }
+        };
+        var resolver = android.content.ContentResolver.wrap(provider);
+        var file = android.net.Uri.parse("content://test.attachments/video");
+        try {
+            MainActivity.attachmentInfo(resolver, file, null);
+            throw new AssertionError("known oversized files must fail at metadata preflight");
+        } catch (Vault.Limit error) {
+            check(error.getMessage().contains("100 MiB"), "preflight reports the size limit");
+        }
+        reportedSize[0] = Vault.MAX_AV_ATTACHMENT;
+        check(MainActivity.attachmentInfo(resolver, file, null).name().equals("選取的影片.mp4"),
+                "a file exactly at the limit can proceed");
+        reportedSize[0] = -1;
+        check(MainActivity.attachmentInfo(resolver, file, null).mime().equals("video/mp4"),
+                "a file with unknown size can proceed to the streaming limit");
+    }
+
     private void dragMediaProgress(MainActivity ui) throws Exception {
         runOnMainSync(() -> {
             View seek = action(ui, "播放進度");
             seek.requestRectangleOnScreen(new android.graphics.Rect(0, 0, seek.getWidth(), seek.getHeight()), true);
         });
-        await(() -> onMain(() -> action(ui, "播放進度").getGlobalVisibleRect(new android.graphics.Rect())),
-                "seek bar is visible");
+        await(() -> onMain(() -> {
+            View seek = action(ui, "播放進度");
+            android.graphics.Rect visible = new android.graphics.Rect();
+            return seek != null && seek.getGlobalVisibleRect(visible) && visible.height() == seek.getHeight();
+        }), "whole seek bar is visible");
         Point[] points = onMain(() -> {
             View seek = action(ui, "播放進度");
             Point middle = center(seek);
@@ -329,7 +368,11 @@ public final class PinbaoRegression extends Instrumentation {
         });
         long down = SystemClock.uptimeMillis();
         dragEvent(down, MotionEvent.ACTION_DOWN, points[0]);
-        dragEvent(down, MotionEvent.ACTION_MOVE, points[1]);
+        for (int step = 1; step <= 4; step++) {
+            SystemClock.sleep(45);
+            float x = points[0].x() + (points[1].x() - points[0].x()) * step / 4f;
+            dragEvent(down, MotionEvent.ACTION_MOVE, new Point(x, points[0].y()));
+        }
         dragEvent(down, MotionEvent.ACTION_UP, points[1]);
     }
 

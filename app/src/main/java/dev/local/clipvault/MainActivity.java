@@ -6,6 +6,7 @@ import android.app.KeyguardManager;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
+import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
@@ -1193,7 +1194,7 @@ public final class MainActivity extends Activity {
             return;
         }
         if (capture.uri() != null) {
-            runForeground(() -> attachmentInfo(capture.uri(), capture.mime()),
+            runForeground(() -> attachmentInfo(getContentResolver(), capture.uri(), capture.mime()),
                     attachment -> confirmCapture(capture, column, attachment));
         } else {
             confirmCapture(capture, column, null);
@@ -1285,17 +1286,17 @@ public final class MainActivity extends Activity {
         target.postDelayed(() -> target.setBackground(panel(18)), 2200);
     }
 
-    private record AttachmentInfo(String mime, String name) {}
+    record AttachmentInfo(String mime, String name) {}
 
-    private AttachmentInfo attachmentInfo(Uri uri, String hint) throws Vault.Limit {
+    static AttachmentInfo attachmentInfo(ContentResolver resolver, Uri uri, String hint) throws Vault.Limit {
         if (!isContent(uri)) throw new Vault.Limit("無法讀取此附件。");
-        String mime = getContentResolver().getType(uri);
+        String mime = resolver.getType(uri);
         if (mime == null || mime.equals("application/octet-stream")) mime = hint;
         if (!Vault.supportsImport(mime)) throw new Vault.Limit("請選擇圖片、音訊或影片附件。");
 
         String name = Vault.supportsMedia(mime) ? mime.startsWith("audio/") ? "音訊" : "影片" : "圖片";
         long size = -1;
-        try (Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE},
+        try (Cursor cursor = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE},
                 null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
                 int sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE);
