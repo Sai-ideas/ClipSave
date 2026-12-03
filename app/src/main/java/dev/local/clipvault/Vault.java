@@ -973,30 +973,54 @@ final class Vault {
     }
 
     private void consolidateAttachments() throws Exception {
-        Map<StoredAttachment, List<String>> candidates = new HashMap<>();
+        Map<StoredAttachment, Integer> counts = new HashMap<>();
+        Map<String, StoredAttachment> stored = storedAttachments(entries, drafts);
+        for (StoredAttachment metadata : stored.values()) counts.merge(metadata, 1, Integer::sum);
+        Map<FileFingerprint, String> candidates = new HashMap<>();
         Map<String, String> replacements = new HashMap<>();
-        for (var item : storedAttachments(entries, drafts).entrySet()) {
+        for (var item : stored.entrySet()) {
             String id = item.getKey();
             StoredAttachment metadata = item.getValue();
-            if (!file(id).exists()) continue;
-            List<String> sameSize = candidates.computeIfAbsent(metadata, ignored -> new ArrayList<>());
-            for (String candidate : sameSize) {
-                try {
-                    if (sameAttachment(id, candidate, metadata)) {
-                        replacements.put(id, candidate);
-                        break;
-                    }
-                } catch (IOException | java.security.GeneralSecurityException unavailable) {
-                    // A damaged record stays referenced so the upgrade never discards it.
-                }
+            if (counts.get(metadata) < 2 || !file(id).exists()) continue;
+            try {
+                var fingerprint = new FileFingerprint(metadata, fingerprint(id, metadata));
+                String candidate = candidates.putIfAbsent(fingerprint, id);
+                if (candidate != null && sameAttachment(id, candidate, metadata)) replacements.put(id, candidate);
+            } catch (IOException | java.security.GeneralSecurityException unavailable) {
+                // A damaged record stays referenced so the upgrade never discards it.
             }
-            if (!replacements.containsKey(id)) sameSize.add(id);
         }
         ArrayList<Entry> updated = new ArrayList<>(entries.size());
         for (Entry entry : entries) updated.add(entry.remapAttachments(replacements));
         ArrayList<Draft> articles = new ArrayList<>(drafts.size());
         for (Draft draft : drafts) articles.add(draft.remapAttachments(replacements));
         commit(updated, retention, articles);
+    }
+
+    private record FileFingerprint(StoredAttachment metadata, String digest) {}
+
+    private String fingerprint(String id, StoredAttachment metadata) throws Exception {
+        java.security.MessageDigest hash = java.security.MessageDigest.getInstance("SHA-256");
+        if (metadata.media()) {
+            byte[] buffer = new byte[64 * 1024];
+            try (var reader = openMedia(id, metadata.bytes())) {
+                long offset = 0;
+                for (int count; (count = reader.readAt(offset, buffer, 0, buffer.length)) != -1;) {
+                    hash.update(buffer, 0, count);
+                    offset += count;
+                }
+            } finally {
+                Arrays.fill(buffer, (byte) 0);
+            }
+        } else {
+            byte[] plain = readAttachmentFile(id);
+            try {
+                hash.update(plain);
+            } finally {
+                Arrays.fill(plain, (byte) 0);
+            }
+        }
+        return android.util.Base64.encodeToString(hash.digest(), android.util.Base64.NO_WRAP);
     }
 
     private boolean sameAttachment(String left, String right, StoredAttachment metadata) throws Exception {
