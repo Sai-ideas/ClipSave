@@ -309,7 +309,24 @@ final class Article {
         return content.replace("\r\n", "\n").replace('\r', '\n');
     }
 
+    enum ZipFormat {
+        WEB("網頁 ZIP", "clipsave-web.zip"),
+        MARKDOWN("Markdown ZIP", "clipsave-article.zip");
+
+        final String label;
+        final String filename;
+
+        ZipFormat(String label, String filename) {
+            this.label = label;
+            this.filename = filename;
+        }
+    }
+
     static void writeZip(Vault vault, Draft draft, OutputStream destination) throws Exception {
+        writeZip(vault, draft, destination, ZipFormat.MARKDOWN);
+    }
+
+    static void writeZip(Vault vault, Draft draft, OutputStream destination, ZipFormat format) throws Exception {
         Map<String, String> names = attachmentNames(draft);
         Map<String, String> rewrites = new HashMap<>();
         Map<String, Vault.ImageRef> inline = inlineImages(draft);
@@ -320,7 +337,19 @@ final class Article {
         String markdown = rewriteImagePaths(exportMarkdown(draft), rewrites);
         HashSet<String> written = new HashSet<>();
         try (ZipOutputStream zip = new ZipOutputStream(destination)) {
-            write(zip, "article.md", markdown.getBytes(StandardCharsets.UTF_8));
+            if (format == ZipFormat.WEB) {
+                var images = new HashSet<String>();
+                for (Vault.ImageRef image : inline.values()) images.add(names.get(image.id()));
+                var media = new HashMap<String, Boolean>();
+                for (Draft.Block block : draft.blocks()) {
+                    if (block.image()) images.add(names.get(block.attachmentId()));
+                    if (block.media()) media.put(names.get(block.attachmentId()), block.audio());
+                }
+                String html = ArticleWebPage.render(draft.title(), markdown, images, media);
+                write(zip, "index.html", html.getBytes(StandardCharsets.UTF_8));
+            } else {
+                write(zip, "article.md", markdown.getBytes(StandardCharsets.UTF_8));
+            }
             for (Draft.Block block : draft.blocks()) {
                 if (!block.attachment()) continue;
                 String path = names.get(block.attachmentId());

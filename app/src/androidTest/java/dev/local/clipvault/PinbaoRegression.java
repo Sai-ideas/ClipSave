@@ -45,6 +45,7 @@ public final class PinbaoRegression extends Instrumentation {
     private boolean interfaceOnly;
     private boolean attachmentsOnly;
     private boolean attachmentLimitOnly;
+    private boolean webExportOnly;
     private String reportTrashTimings = "";
 
     @Override public void onCreate(Bundle arguments) {
@@ -58,6 +59,7 @@ public final class PinbaoRegression extends Instrumentation {
         interfaceOnly = arguments != null && "interface".equals(arguments.getString("scope"));
         attachmentsOnly = arguments != null && "attachments".equals(arguments.getString("scope"));
         attachmentLimitOnly = arguments != null && "attachment-limit".equals(arguments.getString("scope"));
+        webExportOnly = arguments != null && "web-export".equals(arguments.getString("scope"));
         start();
     }
 
@@ -65,7 +67,9 @@ public final class PinbaoRegression extends Instrumentation {
         Bundle report = new Bundle();
         try {
             Vault vault = Vault.get(getTargetContext());
-            if (attachmentLimitOnly) {
+            if (webExportOnly) {
+                webExport(vault, UUID.randomUUID().toString());
+            } else if (attachmentLimitOnly) {
                 mediaSizeLimit(vault, UUID.randomUUID().toString());
             } else if (attachmentsOnly) {
                 localAttachments(vault, UUID.randomUUID().toString());
@@ -94,7 +98,7 @@ public final class PinbaoRegression extends Instrumentation {
             }
             var config = getTargetContext().getResources().getConfiguration();
             int dpi = getTargetContext().getResources().getDisplayMetrics().densityDpi;
-            String suite = attachmentLimitOnly ? "100 MiB attachment limit" : attachmentsOnly ? "local attachments" : interfaceOnly ? "card interface" : managementOnly ? "card management" : articleImagesOnly ? "article image round trip" : markdownMediaOnly ? "Markdown media"
+            String suite = webExportOnly ? "offline web ZIP" : attachmentLimitOnly ? "100 MiB attachment limit" : attachmentsOnly ? "local attachments" : interfaceOnly ? "card interface" : managementOnly ? "card management" : articleImagesOnly ? "article image round trip" : markdownMediaOnly ? "Markdown media"
                     : cardsOnly ? "shared cards" : linksOnly ? "URL and video preview"
                     : (contentOnly ? "" : "Pinbao, ") + "content editing, previews, and shared cards";
             report.putString("stream", "PASS " + suite + " at " + config.screenWidthDp
@@ -103,6 +107,108 @@ public final class PinbaoRegression extends Instrumentation {
         } catch (Throwable error) {
             report.putString("stream", android.util.Log.getStackTraceString(error));
             finish(Activity.RESULT_CANCELED, report);
+        }
+    }
+
+    private void webExport(Vault vault, String marker) throws Exception {
+        var resolver = getTargetContext().getContentResolver();
+        String filename = "驗收網頁-" + marker + ".zip";
+        var values = new android.content.ContentValues();
+        values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, filename);
+        values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/zip");
+        var destination = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+        check(destination != null, "web export destination");
+        Draft created = vault.createDraft("網頁輸出 " + marker);
+        MainActivity screen = null;
+        ArrayList<String> fixtures = new ArrayList<>();
+        try {
+            var image = android.graphics.Bitmap.createBitmap(4, 4, android.graphics.Bitmap.Config.ARGB_8888);
+            image.eraseColor(Color.BLUE);
+            var png = new java.io.ByteArrayOutputStream();
+            image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, png);
+            image.recycle();
+            Vault.Entry picture = vault.addAttachment("image/png", "封面.png", png.toByteArray(), false, "");
+            fixtures.add(picture.id());
+            Vault.Entry video;
+            try (var input = getContext().getAssets().open("local-media/blue.mp4")) {
+                video = vault.saveMedia("video/mp4", "影片 & 範例.mp4", input, false, "", null, false).entry();
+            }
+            fixtures.add(video.id());
+            Vault.Entry audio;
+            try (var input = getContext().getAssets().open("local-media/tone.mp3")) {
+                audio = vault.saveMedia("audio/mpeg", "音訊.mp3", input, false, "", null, false).entry();
+            }
+            fixtures.add(audio.id());
+            String markdown = "## 從剪輯到文章\n\n- [x] 排好順序\n\n"
+                    + "[資料來源](https://example.com/)\n\n![遠端圖](https://example.com/track.png)\n\n"
+                    + "<script>alert(1)</script>\n\n[危險網址](javascript:alert%281%29)";
+            Draft withText = vault.updateDraft(created, created.withContent(created.title(),
+                    List.of(Draft.Block.text(Draft.Block.Kind.TEXT.mime, markdown, TextFormat.MARKDOWN_CARD))));
+            Draft article = vault.addDraftClips(withText.id(), List.of(picture.id(), audio.id(), video.id(), video.id()), false);
+
+            var raw = new java.io.ByteArrayOutputStream();
+            Article.writeZip(vault, article, raw);
+            try (var zip = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(raw.toByteArray()))) {
+                check(zip.getNextEntry().getName().equals("article.md")
+                        && new String(readBytes(zip), StandardCharsets.UTF_8).contains("下載影片"), "Markdown ZIP remains portable");
+            }
+
+            screen = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            MainActivity ui = screen;
+            await(() -> onMain(() -> ui.canAct() && action(ui, "拼報") != null), "export fixture ready");
+            onMain(() -> action(ui, "拼報").performClick());
+            await(() -> onMain(() -> ui.canAct() && named(root(ui), article.title()) != null), "web export draft on shelf");
+            onMain(() -> button((View) named(root(ui), article.title()).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> ui.canAct() && action(ui, "匯出 ZIP") != null), "export toolbar");
+            onMain(() -> action(ui, "匯出 ZIP").performClick());
+            onMain(() -> choose(dialog(ui).getListView(), "網頁 ZIP"));
+            await(() -> onMain(() -> dialog(ui) != null && named(dialogRoot(ui), "匯出網頁 ZIP") != null),
+                    "web export confirmation explains how to open it");
+
+            var filter = new android.content.IntentFilter(Intent.ACTION_CREATE_DOCUMENT);
+            filter.addDataType("application/zip");
+            filter.addCategory(Intent.CATEGORY_OPENABLE);
+            ActivityMonitor monitor = addMonitor(filter, new ActivityResult(Activity.RESULT_OK,
+                    new Intent().setData(destination)), true);
+            try {
+                onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+                java.util.Map<String, byte[]> entries = new java.util.HashMap<>();
+                await(() -> {
+                    try (var input = resolver.openInputStream(destination);
+                         var zip = new java.util.zip.ZipInputStream(input)) {
+                        entries.clear();
+                        for (java.util.zip.ZipEntry file; (file = zip.getNextEntry()) != null;) {
+                            entries.put(file.getName(), readBytes(zip));
+                        }
+                        return entries.size() == 4;
+                    } catch (java.io.IOException pending) {
+                        return false;
+                    }
+                }, "web ZIP contains one HTML page and three unique files");
+                check(monitor.getHits() == 1, "web export opens the ZIP picker once");
+                String html = new String(entries.get("index.html"), StandardCharsets.UTF_8);
+                var page = org.jsoup.Jsoup.parse(html);
+                check(page.title().equals(article.title()) && page.selectFirst("h2").text().equals("從剪輯到文章")
+                        && page.select("input[checked][disabled]").size() == 1, "body and tasks render as HTML");
+                check(page.select("audio[controls]").size() == 1 && page.select("video[controls]").size() == 2
+                        && page.select("video").get(0).attr("src").equals(page.select("video").get(1).attr("src")),
+                        "browser players share repeated video payloads");
+                for (var asset : page.select("img[src], audio[src], video[src]")) {
+                    check(entries.containsKey(asset.attr("src")), "embedded media refers to a bundled relative path");
+                }
+                check(page.select("img[src]").size() == 1 && page.select("a[href=https://example.com/]").size() == 1
+                        && page.select("script, a[href^=javascript:]").isEmpty()
+                        && page.select("meta[http-equiv=Content-Security-Policy]").size() == 1,
+                        "offline page packages local images, retains links, and escapes active markup");
+            } finally {
+                removeMonitor(monitor);
+            }
+        } finally {
+            if (screen != null) runOnMainSync(screen::finish);
+            vault.deleteDraft(vault.draft(created.id()));
+            vault.deleteClips(Set.copyOf(fixtures));
+            resolver.delete(destination, null, null);
         }
     }
 

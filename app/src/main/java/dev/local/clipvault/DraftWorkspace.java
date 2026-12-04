@@ -69,7 +69,7 @@ final class DraftWorkspace {
     private Position remembered;
     private record Position(String draftId, int scrollY) {}
     private record Opened(Draft draft, Set<String> sourceDifferences) {}
-    private record Export(String id, long updatedAt, boolean sensitive, Uri location) {}
+    private record Export(String id, long updatedAt, boolean sensitive, Article.ZipFormat format, Uri location) {}
     private record DeleteTarget(Draft draft, List<Draft> shelf, Set<String> files) {}
 
     DraftWorkspace(MainActivity activity, Vault vault) {
@@ -1148,21 +1148,30 @@ final class DraftWorkspace {
     }
 
     private void export(Draft draft) {
-        String description = draft.sensitive()
-                ? "ZIP 內的私密文字與圖片可直接讀取。請確認你要把它匯出到選取的位置。"
-                : "ZIP 內含文章的 Markdown 和圖片，可解壓後交給發布平台。";
-        activity.confirm("匯出文章 ZIP", description, "選擇位置", () -> {
+        Article.ZipFormat[] formats = Article.ZipFormat.values();
+        String[] labels = java.util.Arrays.stream(formats).map(format -> format.label).toArray(String[]::new);
+        activity.show(new AlertDialog.Builder(activity).setTitle("匯出格式")
+                .setItems(labels, (dialog, which) -> export(draft, formats[which]))
+                .setNegativeButton("取消", null), draft.sensitive());
+    }
+
+    private void export(Draft draft, Article.ZipFormat format) {
+        String description = format == Article.ZipFormat.WEB
+                ? "解壓後用瀏覽器開啟 index.html，即可閱讀文章及播放本機附件。"
+                : "ZIP 內含 article.md 和附件，可解壓後編輯或交給發布平台。";
+        if (draft.sensitive()) description += "\n\nZIP 內的私密文章和附件可直接讀取。";
+        activity.confirm("匯出" + format.label, description, "選擇位置", () -> {
             if (!activity.canAct() || export != null) return;
-            export = new Export(draft.id(), draft.updatedAt(), draft.sensitive(), null);
+            export = new Export(draft.id(), draft.updatedAt(), draft.sensitive(), format, null);
             Intent picker = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                    .setType("application/zip").putExtra(Intent.EXTRA_TITLE, "clipsave-article.zip");
+                    .setType("application/zip").putExtra(Intent.EXTRA_TITLE, format.filename);
             try {
                 activity.startActivityForResult(picker, EXPORT_REQUEST);
             } catch (RuntimeException error) {
                 cancelExport();
                 activity.toast("無法開啟檔案選擇器。");
             }
-        });
+        }, draft.sensitive());
     }
 
     void exportResult(Uri location) {
@@ -1170,7 +1179,7 @@ final class DraftWorkspace {
             cancelExport();
             return;
         }
-        export = new Export(export.id(), export.updatedAt(), export.sensitive(), location);
+        export = new Export(export.id(), export.updatedAt(), export.sensitive(), export.format(), location);
         resumeExport();
     }
 
@@ -1188,7 +1197,7 @@ final class DraftWorkspace {
             }
             try (OutputStream output = activity.getContentResolver().openOutputStream(selected.location(), "wt")) {
                 if (output == null) throw new Vault.Limit("無法寫入匯出位置。");
-                Article.writeZip(vault, draft, output);
+                Article.writeZip(vault, draft, output, selected.format());
             }
             return null;
         }, ignored -> activity.toast("文章已匯出。"), null);
