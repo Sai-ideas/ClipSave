@@ -153,6 +153,12 @@ public final class PinbaoRegression extends Instrumentation {
                         && new String(readBytes(zip), StandardCharsets.UTF_8).contains("下載影片"), "Markdown ZIP remains portable");
             }
 
+            var webBytes = new java.io.ByteArrayOutputStream();
+            Article.writeZip(vault, article, webBytes, Article.ZipFormat.WEB);
+            try (var zip = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(webBytes.toByteArray()))) {
+                check(zip.getNextEntry().getName().equals("index.html"), "web archive is valid before picker integration");
+            }
+
             screen = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             MainActivity ui = screen;
@@ -173,6 +179,7 @@ public final class PinbaoRegression extends Instrumentation {
                     new Intent().setData(destination)), true);
             try {
                 onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+                await(() -> monitor.getHits() == 1, "create-document result delivered");
                 java.util.Map<String, byte[]> entries = new java.util.HashMap<>();
                 await(() -> {
                     try (var input = resolver.openInputStream(destination);

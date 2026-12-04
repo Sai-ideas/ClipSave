@@ -1186,8 +1186,7 @@ final class DraftWorkspace {
     void cancelExport() { export = null; }
 
     void resumeExport() {
-        if (export == null || export.location() == null || !activity.canAct()
-                || !activity.hasWindowFocus()) return;
+        if (export == null || export.location() == null || !activity.canAct()) return;
         Export selected = export;
         export = null;
         activity.run(() -> {
