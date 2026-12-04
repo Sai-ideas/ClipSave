@@ -55,13 +55,28 @@ final class CardImages {
         return image;
     }
 
+    ImageView bindVideo(Vault.Entry entry, Vault vault) {
+        ImageView image = view(activity, "影片縮圖", cache.get(entry.id()));
+        image.setImportantForAccessibility(ImageView.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        cards.add(new Target(entry.id(), image, 0, (width, height) -> VideoCover.load(vault, entry.id())));
+        return image;
+    }
+
+    ImageView bindVideo(Draft draft, Draft.Block block, Vault vault) {
+        ImageView image = view(activity, "影片縮圖", cache.get(block.attachmentId()));
+        image.setImportantForAccessibility(ImageView.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        cards.add(new Target(block.attachmentId(), image, 0, (width, height) ->
+                VideoCover.load(vault.draftMedia(draft, block))));
+        return image;
+    }
+
     ImageView bind(Draft draft, Draft.Block block, Vault vault, boolean expanded) {
         ImageView image = view(activity, "拼報圖片", null);
         int heightLimit = expanded ? Math.min(activity.dp(560), activity.getResources().getDisplayMetrics().heightPixels)
                 : activity.dp(120);
         image.setMinimumHeight(activity.dp(80));
         image.setMaxHeight(heightLimit);
-        cards.add(new Target(block.sourceId(), image, heightLimit, (width, height) ->
+        cards.add(new Target(block.attachmentId(), image, heightLimit, (width, height) ->
                 activity.decodeCardThumbnail(vault.draftImage(draft, block), width, height)));
         image.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             if (right - left == oldRight - oldLeft) return;
@@ -121,7 +136,10 @@ final class CardImages {
             }
             Bitmap thumbnail = result;
             activity.runOnUiThread(() -> {
-                if (generation != version || activity.isDestroyed()) return;
+                if (generation != version || activity.isDestroyed()) {
+                    if (thumbnail != null) thumbnail.recycle();
+                    return;
+                }
                 pending = null;
                 if (thumbnail == null) {
                     unavailable.add(key);

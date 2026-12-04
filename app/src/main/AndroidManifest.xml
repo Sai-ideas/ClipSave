@@ -22,6 +22,8 @@
                 <category android:name="android.intent.category.DEFAULT"/>
                 <data android:mimeType="text/plain"/>
                 <data android:mimeType="image/*"/>
+                <data android:mimeType="audio/*"/>
+                <data android:mimeType="video/*"/>
             </intent-filter>
             <intent-filter android:label="存到剪存">
                 <action android:name="android.intent.action.PROCESS_TEXT"/>

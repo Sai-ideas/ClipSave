@@ -87,6 +87,7 @@ final class MarkdownPreview extends WebView {
         super(activity);
         this.activity = activity;
         media = new MarkdownMedia(activity, this);
+        activity.localMedia.stop();
         activity.linkPreviews.stopPlaying();
         activity.markdownPreview = this;
         setBackgroundColor(Color.TRANSPARENT);
@@ -172,7 +173,7 @@ final class MarkdownPreview extends WebView {
             Set<Integer> positions = new HashSet<>();
             List<MarkdownMedia.Target> links = new ArrayList<>();
             try {
-                markup = renderer(localImages.get(), token, source, editable, positions, links, sensitive)
+                markup = renderer(localImages.get(), token, source, editable, positions, links, sensitive, Collections.emptySet())
                         .render(parseForPreview(source));
             } catch (RuntimeException | StackOverflowError error) {
                 markup = "<p>無法預覽這段 Markdown。可以返回查看原文。</p>";
@@ -202,8 +203,12 @@ final class MarkdownPreview extends WebView {
     }
 
     static String renderMarkup(String source) {
-        return renderer(Collections.emptyMap(), "", source, ignored -> false, Collections.emptySet(), null, false)
-                .render(parseForPreview(source));
+        return renderExportMarkup(source, Collections.emptySet());
+    }
+
+    static String renderExportMarkup(String source, Set<String> exportedImages) {
+        return renderer(Collections.emptyMap(), "", source, ignored -> false, Collections.emptySet(), null, false,
+                exportedImages).render(parseForPreview(source));
     }
 
     static String updateTask(String source, int position, boolean checked) {
@@ -243,7 +248,7 @@ final class MarkdownPreview extends WebView {
 
     private static HtmlRenderer renderer(Map<String, byte[]> images, String token, String source,
                                          IntPredicate editable, Set<Integer> positions, List<MarkdownMedia.Target> links,
-                                         boolean sensitive) {
+                                         boolean sensitive, Set<String> exportedImages) {
         Map<String, String> encoded = new HashMap<>();
         return HtmlRenderer.builder().escapeHtml(true).sanitizeUrls(true)
                 .nodeRendererFactory(context -> new NodeRenderer() {
@@ -286,7 +291,10 @@ final class MarkdownPreview extends WebView {
                     if (!(node instanceof Image image) || !tag.equals("img")) return;
                     String destination = image.getDestination();
                     byte[] local = images.get(destination);
-                    if (local == null) {
+                    if (exportedImages.contains(destination)) {
+                        attributes.put("src", destination);
+                        attributes.put("loading", "lazy");
+                    } else if (local == null) {
                         attributes.remove("src");
                         URI remote = links == null ? null : Article.webUri(destination);
                         if (remote != null) {

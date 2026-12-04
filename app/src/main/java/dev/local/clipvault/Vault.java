@@ -12,6 +12,7 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
@@ -37,11 +38,13 @@ final class Vault {
     static final int MAX_LINK = 20_000;
     static final int MAX_CLIP_TITLE = 80;
     static final int MAX_ATTACHMENT = 16 * 1024 * 1024;
+    static final int MAX_AV_ATTACHMENT = 100 * 1024 * 1024;
     private static final int MAX_ENTRIES = 200;
     static final int MAX_TRASH_ENTRIES = 200;
     private static final int MAX_DRAFTS = 30;
     private static final int MAX_DRAFT_TEXT = 500_000;
-    private static final long MAX_MEDIA_TOTAL = 96L * 1024 * 1024;
+    private static final long MAX_IMAGE_TOTAL = 96L * 1024 * 1024;
+    private static final long MAX_AV_TOTAL = 512L * 1024 * 1024;
     private static final String KEY_ALIAS = "clipvault.v1";
     private static final String INDEX_PURPOSE = "index.v1";
     private static final long DAY = 86_400_000L;
@@ -77,7 +80,7 @@ final class Vault {
 
     record Entry(String id, String mime, String content, long savedAt, int bytes,
                  boolean pinned, boolean starred, boolean sensitive, String tag, String title,
-                 String url, TextFormat format, Map<String, ImageRef> images) {
+                 String url, TextFormat format, Map<String, ImageRef> images, String attachmentId) {
         Entry {
             images = Vault.ImageRef.immutable(images);
         }
@@ -87,22 +90,34 @@ final class Vault {
             this(id, mime, content, savedAt, bytes, pinned, starred, sensitive, tag, title, url, format, Collections.emptyMap());
         }
 
+        Entry(String id, String mime, String content, long savedAt, int bytes, boolean pinned,
+              boolean starred, boolean sensitive, String tag, String title, String url, TextFormat format,
+              Map<String, ImageRef> images) {
+            this(id, mime, content, savedAt, bytes, pinned, starred, sensitive, tag, title, url, format, images,
+                    mime.equals("text/plain") ? "" : id);
+        }
+
         boolean attachment() { return !mime.equals("text/plain"); }
 
         boolean image() { return mime.startsWith("image/"); }
 
+        boolean media() { return audio() || mime.startsWith("video/"); }
+
+        boolean audio() { return mime.startsWith("audio/"); }
+
         String type() {
             if (mime.equals("application/pdf")) return "PDF";
             if (image()) return "圖片";
+            if (media()) return audio() ? "音訊" : "影片";
             if (format.listStyle() != null) return "清單";
             URI destination = Article.standaloneWebLink(content, format);
             if (destination != null) return Article.webCardLabel(destination);
             return format == TextFormat.URL ? "網址" : "Markdown";
         }
 
-        boolean canAddToPinbao() { return !attachment() || supportsAttachment(mime); }
+        boolean canAddToPinbao() { return !attachment() || supportsImport(mime); }
 
-        boolean canEditUrl() { return canAddToPinbao() && format.listStyle() == null; }
+        boolean canEditUrl() { return (!attachment() || image()) && format.listStyle() == null; }
 
         String displayTitle() {
             if (!title.isEmpty()) return title;
@@ -113,20 +128,25 @@ final class Vault {
         String displayTitle(String type) {
             if (!title.isEmpty()) return title;
             if (sensitive) return "****";
-            if (image() && !content.isBlank()) return content;
+            if ((image() || media()) && !content.isBlank()) return content;
             return type.equals("PDF") ? "附件" : type;
         }
 
         Entry withOptions(boolean pin, boolean star, String label, String description) {
-            return new Entry(id, mime, content, savedAt, bytes, pin, star, sensitive, label, description, url, format, images);
+            return new Entry(id, mime, content, savedAt, bytes, pin, star, sensitive, label, description, url, format, images, attachmentId);
         }
 
         Entry protect(String description) {
-            return new Entry(id, mime, content, savedAt, bytes, pinned, starred, true, tag, description, url, format, images);
+            return new Entry(id, mime, content, savedAt, bytes, pinned, starred, true, tag, description, url, format, images, attachmentId);
         }
 
         Entry restored(long now) {
-            return new Entry(id, mime, content, now, bytes, pinned, starred, sensitive, tag, title, url, format, images);
+            return new Entry(id, mime, content, now, bytes, pinned, starred, sensitive, tag, title, url, format, images, attachmentId);
+        }
+
+        Entry remapAttachments(Map<String, String> replacements) {
+            return new Entry(id, mime, content, savedAt, bytes, pinned, starred, sensitive, tag, title, url, format,
+                    remapImages(images, replacements), replacements.getOrDefault(attachmentId, attachmentId));
         }
 
         JSONObject toJson() throws Exception {
@@ -134,7 +154,7 @@ final class Vault {
                     .put("id", id).put("mime", mime).put("content", content)
                     .put("savedAt", savedAt).put("bytes", bytes).put("pinned", pinned)
                     .put("starred", starred).put("sensitive", sensitive).put("tag", tag)
-                    .put("title", title).put("url", url).put("format", format.name()).put("images", ImageRef.write(images));
+                    .put("title", title).put("url", url).put("format", format.name()).put("images", ImageRef.write(images)).put("attachmentId", attachmentId);
         }
 
         static Entry fromJson(JSONObject json) throws Exception {
@@ -149,7 +169,8 @@ final class Vault {
                     json.getLong("savedAt"), json.getInt("bytes"), json.getBoolean("pinned"),
                     json.getBoolean("starred"), json.getBoolean("sensitive"), json.getString("tag"),
                     json.optString("title", json.optString("privateDescription", "")), url,
-                    TextFormat.stored(json.optString("format"), TextFormat.LEGACY), ImageRef.read(json.optJSONObject("images")));
+                    TextFormat.stored(json.optString("format"), TextFormat.LEGACY), ImageRef.read(json.optJSONObject("images")),
+                    json.optString("attachmentId", mime.equals("text/plain") ? "" : json.getString("id")));
         }
     }
 
@@ -286,9 +307,9 @@ final class Vault {
             }
         }
         prune();
-        Map<String, Integer> stored = storedAttachments(entries, drafts);
+        Map<String, StoredAttachment> stored = storedAttachments(entries, drafts);
         for (ImageRef image : article.images().values()) {
-            if (!Integer.valueOf(image.bytes()).equals(stored.get(image.id())) || !file(image.id()).exists()) {
+            if (!new StoredAttachment(image.bytes(), false).equals(stored.get(image.id())) || !file(image.id()).exists()) {
                 throw new Limit("文章圖片已無法讀取，請從拼報重新複製。");
             }
         }
@@ -361,7 +382,7 @@ final class Vault {
     private void updateClip(Entry current, String content, String url, TextFormat format) throws Exception {
         Entry changed = new Entry(current.id(), current.mime(), content, current.savedAt(), current.bytes(),
                 current.pinned(), current.starred(), current.sensitive(), current.tag(),
-                current.title(), url, format, Article.keepImages(content, current.images()));
+                current.title(), url, format, Article.keepImages(content, current.images()), current.attachmentId());
         if (!changed.equals(current)) update(changed);
     }
 
@@ -397,33 +418,121 @@ final class Vault {
             throw new Limit("請選擇 16 MiB 以內的圖片。");
         }
         load();
-        if (capture) {
-            for (Entry existing : entries) {
-                if (!captureCandidate(existing, sensitive) || !existing.attachment()
-                        || existing.bytes() != data.length || !file(existing.id()).exists()) continue;
-                byte[] stored = attachmentData(existing.id());
-                try {
-                    if (Arrays.equals(stored, data)) return new CaptureResult(existing, true);
-                } finally {
-                    Arrays.fill(stored, (byte) 0);
-                }
+        prune();
+        String shared = null;
+        for (var item : storedAttachments(entries, drafts).entrySet()) {
+            StoredAttachment file = item.getValue();
+            if (file.media() || file.bytes() != data.length) continue;
+            byte[] stored;
+            try {
+                stored = readAttachmentFile(item.getKey());
+            } catch (Exception unavailable) {
+                continue;
+            }
+            try {
+                if (!Arrays.equals(stored, data)) continue;
+                shared = item.getKey();
+                Entry original = capture ? attachmentCandidate(shared, sensitive) : null;
+                if (original != null) return new CaptureResult(original, true);
+                break;
+            } finally {
+                Arrays.fill(stored, (byte) 0);
             }
         }
-        prune();
-        ArrayList<Entry> next = new ArrayList<>(entries);
-        long used = storedAttachments(next, drafts).values().stream().mapToLong(Integer::longValue).sum();
-        if (used + data.length > MAX_MEDIA_TOTAL) throw new Limit("附件空間已滿（96 MiB）。");
-        Entry entry = new Entry(UUID.randomUUID().toString(), mime, name, System.currentTimeMillis(),
-                data.length, false, false, sensitive, "", sensitive ? normalizeTitle(description) : "", "", TextFormat.PLAIN);
-        File encrypted = file(entry.id());
-        write(new AtomicFile(encrypted), encrypt(data, entry.id()));
+        String id = UUID.randomUUID().toString();
+        String attachmentId = shared == null ? id : shared;
+        Entry entry = new Entry(id, mime, name, System.currentTimeMillis(), data.length, false, false,
+                sensitive, "", sensitive ? normalizeTitle(description) : "", "", TextFormat.PLAIN,
+                Collections.emptyMap(), attachmentId);
+        AtomicFile encrypted = new AtomicFile(file(attachmentId));
+        if (shared == null) {
+            if (attachmentBytes(false) + data.length > MAX_IMAGE_TOTAL) {
+                throw new Limit("圖片及既有附件空間已滿（96 MiB）。");
+            }
+            write(encrypted, encrypt(data, attachmentId));
+        }
         try {
-            insert(next, entry, column);
+            insert(new ArrayList<>(entries), entry, column);
         } catch (Exception error) {
-            new AtomicFile(encrypted).delete();
+            if (shared == null) encrypted.delete();
             throw error;
         }
         return new CaptureResult(entry, false);
+    }
+
+    private Entry attachmentCandidate(String attachmentId, boolean sensitive) {
+        for (Entry entry : entries) {
+            if (entry.attachmentId().equals(attachmentId) && captureCandidate(entry, sensitive)) return entry;
+        }
+        return null;
+    }
+
+    synchronized CaptureResult saveMedia(String mime, String name, InputStream input, boolean sensitive,
+                                         String description, String column, boolean capture) throws Exception {
+        if (!supportsMedia(mime)) throw new Limit("請選擇支援的音訊或影片檔案。");
+        load();
+        prune();
+        String id = UUID.randomUUID().toString();
+        File encrypted = file(id);
+        boolean stored = false;
+        try {
+            SecretKey mediaKey = key();
+            int size = EncryptedMedia.write(encrypted, input, mediaKey, id, MAX_AV_ATTACHMENT);
+            String shared = null;
+            try (EncryptedMedia.Reader incoming = new EncryptedMedia.Reader(encrypted, mediaKey, id, size)) {
+                for (var item : storedAttachments(entries, drafts).entrySet()) {
+                    StoredAttachment file = item.getValue();
+                    if (!file.media() || file.bytes() != size || !file(item.getKey()).exists()) continue;
+                    try (EncryptedMedia.Reader original = openMedia(item.getKey(), size)) {
+                        if (EncryptedMedia.same(original, incoming)) {
+                            shared = item.getKey();
+                            break;
+                        }
+                    } catch (IOException unavailable) {
+                        // An invalid or missing original cannot be reused.
+                    }
+                }
+                Entry original = capture && shared != null ? attachmentCandidate(shared, sensitive) : null;
+                if (original != null) return new CaptureResult(original, true);
+                if (shared == null && attachmentBytes(true) + size > MAX_AV_TOTAL) {
+                    throw new Limit("影音附件空間已滿（512 MiB，含垃圾桶）。");
+                }
+                EncryptedMedia.inspect(incoming, mime.startsWith("video/"));
+            }
+            Entry entry = new Entry(id, mime, name, System.currentTimeMillis(), size, false, false,
+                    sensitive, "", sensitive ? normalizeTitle(description) : "", "", TextFormat.PLAIN,
+                    Collections.emptyMap(), shared == null ? id : shared);
+            insert(new ArrayList<>(entries), entry, column);
+            stored = shared == null;
+            return new CaptureResult(entry, false);
+        } finally {
+            if (!stored) encrypted.delete();
+        }
+    }
+
+    private long attachmentBytes(boolean media) {
+        return storedAttachments(entries, drafts).values().stream()
+                .filter(file -> file.media() == media).mapToLong(StoredAttachment::bytes).sum();
+    }
+
+    synchronized EncryptedMedia.Reader mediaReader(String id) throws Exception {
+        Entry entry = attachment(id);
+        if (!entry.media()) throw new IOException("Media unavailable");
+        return mediaReader(entry);
+    }
+
+    synchronized EncryptedMedia.Reader videoCoverSource(String id) throws Exception {
+        Entry entry = attachment(id);
+        if (entry.sensitive() || !entry.media() || entry.audio()) throw new IOException("Video cover unavailable");
+        return mediaReader(entry);
+    }
+
+    private EncryptedMedia.Reader mediaReader(Entry entry) throws Exception {
+        return openMedia(entry.attachmentId(), entry.bytes());
+    }
+
+    private EncryptedMedia.Reader openMedia(String id, int bytes) throws Exception {
+        return new EncryptedMedia.Reader(file(id), key(), id, bytes);
     }
 
     synchronized void updateDetails(String id, String tag, String title) throws Exception {
@@ -491,6 +600,32 @@ final class Vault {
             next.put(id, new TrashMark(board.columnOf(id), now));
         }
         commit(unexpired(retention), retention, drafts, board, next);
+    }
+
+    synchronized Set<String> lastAttachments(Set<String> clips, Draft draft, Set<String> blocks) throws Exception {
+        load();
+        List<Entry> remainingEntries = entries.stream().filter(entry -> !clips.contains(entry.id()))
+                .collect(java.util.stream.Collectors.toList());
+        List<Draft> remainingDrafts = new ArrayList<>(drafts);
+        if (draft != null) {
+            Draft current = draft(draft.id());
+            if (!current.equals(draft)) throw new Limit("拼報已有變更，請重新確認刪除。");
+            remainingDrafts.remove(current);
+            if (blocks != null) remainingDrafts.add(current.withContent(current.title(), current.blocks().stream()
+                    .filter(block -> !blocks.contains(block.id())).collect(java.util.stream.Collectors.toList())));
+        }
+        var orphaned = new HashSet<>(storedAttachments(entries, drafts).keySet());
+        orphaned.removeAll(storedAttachments(remainingEntries, remainingDrafts).keySet());
+        return Set.copyOf(orphaned);
+    }
+
+    private static void checkRemoval(Set<String> confirmed, Set<String> current) throws Limit {
+        if (!confirmed.containsAll(current)) throw new Limit("附件引用已變更，請重新確認刪除。");
+    }
+
+    synchronized void purgeClips(Set<String> ids, boolean verified, Set<String> confirmed) throws Exception {
+        checkRemoval(confirmed, lastAttachments(ids, null, null));
+        purgeClips(ids, verified);
     }
 
     synchronized void purgeClips(Set<String> ids, boolean verified) throws Exception {
@@ -566,7 +701,12 @@ final class Vault {
     }
 
     synchronized byte[] attachmentData(String id) throws Exception {
-        attachment(id);
+        Entry entry = attachment(id);
+        if (entry.media()) throw new IOException("Use the streaming media reader");
+        return readAttachmentFile(entry.attachmentId());
+    }
+
+    private byte[] readAttachmentFile(String id) throws Exception {
         return decrypt(new AtomicFile(file(id)).readFully(), id);
     }
 
@@ -612,6 +752,12 @@ final class Vault {
         return draft(current.id());
     }
 
+    synchronized Draft removeDraftBlocks(Draft draft, Set<String> blocks, boolean verified, Set<String> confirmed)
+            throws Exception {
+        checkRemoval(confirmed, lastAttachments(Set.of(), draft, blocks));
+        return removeDraftBlocks(draft, blocks, verified);
+    }
+
     synchronized Draft removeDraftBlocks(Draft expected, Set<String> ids, boolean verified) throws Exception {
         Draft current = draft(expected.id());
         if (!current.equals(expected)) throw new Limit("拼報已有變更，請重新開啟。");
@@ -639,8 +785,8 @@ final class Vault {
         boolean sensitive = current.sensitive();
         for (String id : entryIds) {
             Entry source = entry(id);
-            if (source.attachment() && !supportsAttachment(source.mime())) {
-                throw new Limit("拼報支援文字、網址與圖片。");
+            if (!source.canAddToPinbao()) {
+                throw new Limit("拼報支援文字、網址、圖片、音訊與影片。");
             }
             sources.add(source);
             sensitive |= source.sensitive();
@@ -652,9 +798,15 @@ final class Vault {
         for (Entry source : sources) {
             if (source.attachment()) {
                 try {
-                    Arrays.fill(attachmentData(source.id()), (byte) 0);
+                    if (source.media()) {
+                        try (var media = mediaReader(source)) {
+                            media.readAt(0, new byte[1], 0, 1);
+                        }
+                    } else {
+                        Arrays.fill(attachmentData(source.id()), (byte) 0);
+                    }
                 } catch (Exception error) {
-                    throw new Limit("有選取的圖片無法讀取，拼報保持原樣。");
+                    throw new Limit("有選取的附件無法讀取，拼報保持原樣。");
                 }
             }
             blocks.add(Draft.Block.fromClip(source));
@@ -679,7 +831,7 @@ final class Vault {
     }
 
     private static boolean sourceDiffers(Draft.Block block, Entry source) {
-        return !block.image() && source != null && !source.attachment()
+        return !block.attachment() && source != null && !source.attachment()
                 && (!source.content().equals(block.content())
                 || ((source.format().explicitCard() || block.format().explicitCard()) && source.format() != block.format())
                 || source.format().markdown(source.content()) != block.format().markdown(block.content()));
@@ -689,7 +841,7 @@ final class Vault {
         Draft current = draft(original.id());
         if (!current.equals(original)) throw new Limit("拼報已有變更，請重新開啟。");
         Draft.Block block = current.blocks().get(index);
-        if (block.sourceId().isEmpty() || block.image()) return null;
+        if (block.sourceId().isEmpty() || block.attachment()) return null;
         Entry source;
         try {
             source = entry(block.sourceId());
@@ -714,6 +866,11 @@ final class Vault {
         return updateDraft(original, original.withContent(original.title(), blocks));
     }
 
+    synchronized void deleteDraft(Draft draft, Set<String> confirmed) throws Exception {
+        checkRemoval(confirmed, lastAttachments(Set.of(), draft, null));
+        deleteDraft(draft);
+    }
+
     synchronized void deleteDraft(Draft confirmed) throws Exception {
         Draft current = draft(confirmed.id());
         if (!current.equals(confirmed)) throw new Limit("拼報已有變更，請重新確認刪除。");
@@ -726,11 +883,26 @@ final class Vault {
         if (!draft(draft.id()).equals(draft) || !block.image() || !draft.blocks().contains(block)) {
             throw new Limit("拼報圖片已變更，請重新開啟。");
         }
-        return decrypt(new AtomicFile(file(block.sourceId())).readFully(), block.sourceId());
+        return readAttachmentFile(block.attachmentId());
+    }
+
+    synchronized EncryptedMedia.Reader draftMedia(Draft draft, Draft.Block block) throws Exception {
+        if (!draft(draft.id()).equals(draft) || !block.media() || !draft.blocks().contains(block)) {
+            throw new Limit("拼報影音已變更，請重新開啟。");
+        }
+        return openMedia(block.attachmentId(), block.bytes());
     }
 
     static boolean supportsAttachment(String mime) {
         return mime != null && mime.matches("image/[a-z0-9.+_-]+");
+    }
+
+    static boolean supportsMedia(String mime) {
+        return mime != null && mime.matches("(?:audio|video)/[a-z0-9.+_-]+");
+    }
+
+    static boolean supportsImport(String mime) {
+        return supportsAttachment(mime) || supportsMedia(mime);
     }
 
     private void insert(ArrayList<Entry> next, Entry entry, String column) throws Exception {
@@ -749,6 +921,7 @@ final class Vault {
         ClipBoard loadedBoard = ClipBoard.initial();
         Map<String, TrashMark> loadedTrash = new HashMap<>();
         int days = 30;
+        boolean sharedAttachments = false;
         byte[] encrypted = null;
         try {
             encrypted = index.readFully();
@@ -760,6 +933,7 @@ final class Vault {
             try {
                 JSONObject state = new JSONObject(new String(plain, StandardCharsets.UTF_8));
                 days = state.getInt("retention");
+                sharedAttachments = state.optBoolean("sharedAttachments");
                 JSONArray data = state.getJSONArray("entries");
                 for (int i = 0; i < data.length(); i++) loaded.add(Entry.fromJson(data.getJSONObject(i)));
                 loadedBoard = ClipBoard.fromJson(state.optJSONObject("clipBoard"));
@@ -794,7 +968,88 @@ final class Vault {
         board = loadedBoard.withEntries(loaded);
         trash = loadedTrash;
         retention = days;
-        removeOrphanFiles();
+        if (encrypted != null && !sharedAttachments) consolidateAttachments();
+        else removeOrphanFiles();
+    }
+
+    private void consolidateAttachments() throws Exception {
+        Map<StoredAttachment, Integer> counts = new HashMap<>();
+        Map<String, StoredAttachment> stored = storedAttachments(entries, drafts);
+        for (StoredAttachment metadata : stored.values()) counts.merge(metadata, 1, Integer::sum);
+        Map<FileFingerprint, String> candidates = new HashMap<>();
+        Map<String, String> replacements = new HashMap<>();
+        for (var item : stored.entrySet()) {
+            String id = item.getKey();
+            StoredAttachment metadata = item.getValue();
+            if (counts.get(metadata) < 2 || !file(id).exists()) continue;
+            try {
+                var fingerprint = new FileFingerprint(metadata, fingerprint(id, metadata));
+                String candidate = candidates.putIfAbsent(fingerprint, id);
+                if (candidate != null && sameAttachment(id, candidate, metadata)) replacements.put(id, candidate);
+            } catch (IOException | java.security.GeneralSecurityException unavailable) {
+                // A damaged record stays referenced so the upgrade never discards it.
+            }
+        }
+        ArrayList<Entry> updated = new ArrayList<>(entries.size());
+        for (Entry entry : entries) updated.add(entry.remapAttachments(replacements));
+        ArrayList<Draft> articles = new ArrayList<>(drafts.size());
+        for (Draft draft : drafts) articles.add(draft.remapAttachments(replacements));
+        commit(updated, retention, articles);
+    }
+
+    private record FileFingerprint(StoredAttachment metadata, String digest) {}
+
+    private String fingerprint(String id, StoredAttachment metadata) throws Exception {
+        java.security.MessageDigest hash = java.security.MessageDigest.getInstance("SHA-256");
+        if (metadata.media()) {
+            byte[] buffer = new byte[64 * 1024];
+            try (var reader = openMedia(id, metadata.bytes())) {
+                long offset = 0;
+                for (int count; (count = reader.readAt(offset, buffer, 0, buffer.length)) != -1;) {
+                    hash.update(buffer, 0, count);
+                    offset += count;
+                }
+            } finally {
+                Arrays.fill(buffer, (byte) 0);
+            }
+        } else {
+            byte[] plain = readAttachmentFile(id);
+            try {
+                hash.update(plain);
+            } finally {
+                Arrays.fill(plain, (byte) 0);
+            }
+        }
+        return android.util.Base64.encodeToString(hash.digest(), android.util.Base64.NO_WRAP);
+    }
+
+    private boolean sameAttachment(String left, String right, StoredAttachment metadata) throws Exception {
+        if (metadata.media()) {
+            try (var a = openMedia(left, metadata.bytes()); var b = openMedia(right, metadata.bytes())) {
+                return EncryptedMedia.same(a, b);
+            }
+        }
+        byte[] a = readAttachmentFile(left);
+        try {
+            byte[] b = readAttachmentFile(right);
+            try {
+                return Arrays.equals(a, b);
+            } finally {
+                Arrays.fill(b, (byte) 0);
+            }
+        } finally {
+            Arrays.fill(a, (byte) 0);
+        }
+    }
+
+    static Map<String, ImageRef> remapImages(Map<String, ImageRef> images, Map<String, String> replacements) {
+        if (images.isEmpty() || replacements.isEmpty()) return images;
+        Map<String, ImageRef> updated = new HashMap<>();
+        for (var item : images.entrySet()) {
+            ImageRef image = item.getValue();
+            updated.put(item.getKey(), new ImageRef(replacements.getOrDefault(image.id(), image.id()), image.bytes()));
+        }
+        return updated;
     }
 
     private boolean expired(Entry entry, int days) {
@@ -855,7 +1110,7 @@ final class Vault {
             draftData.put(saved.toJson());
         }
         byte[] plain = new JSONObject().put("entries", data).put("retention", days).put("drafts", draftData).put("reading", readingData)
-                .put("clipBoard", savedBoard.toJson()).put("trash", trashData)
+                .put("clipBoard", savedBoard.toJson()).put("trash", trashData).put("sharedAttachments", true)
                 .toString().getBytes(StandardCharsets.UTF_8);
         try {
             write(index, encrypt(plain, INDEX_PURPOSE));
@@ -871,26 +1126,36 @@ final class Vault {
         removeOrphanFiles();
     }
 
-    private static HashMap<String, Integer> storedAttachments(List<Entry> entries, List<Draft> drafts) {
-        HashMap<String, Integer> retained = new HashMap<>();
+    private record StoredAttachment(int bytes, boolean media) {}
+
+    private static Map<String, StoredAttachment> storedAttachments(List<Entry> entries, List<Draft> drafts) {
+        Map<String, StoredAttachment> retained = new java.util.LinkedHashMap<>();
         for (Entry entry : entries) {
-            if (entry.attachment()) retained.put(entry.id(), entry.bytes());
-            for (ImageRef image : entry.images().values()) retained.put(image.id(), image.bytes());
+            if (entry.attachment()) {
+                retained.put(entry.attachmentId(), new StoredAttachment(entry.bytes(), entry.media()));
+            }
+            retainImages(retained, entry.images());
         }
         for (Draft draft : drafts) {
             for (Draft.Block block : draft.blocks()) {
-                if (block.image()) retained.put(block.sourceId(), block.bytes());
-                for (ImageRef image : block.images().values()) retained.put(image.id(), image.bytes());
+                if (block.attachment()) {
+                    retained.put(block.attachmentId(), new StoredAttachment(block.bytes(), block.media()));
+                }
+                retainImages(retained, block.images());
             }
         }
         return retained;
+    }
+
+    private static void retainImages(Map<String, StoredAttachment> retained, Map<String, ImageRef> images) {
+        for (ImageRef image : images.values()) retained.put(image.id(), new StoredAttachment(image.bytes(), false));
     }
 
     private void removeOrphanFiles() {
         File[] blobs = folder.listFiles((dir, name) -> name.endsWith(".blob")
                 || name.endsWith(".blob.new") || name.endsWith(".blob.bak"));
         if (blobs == null || blobs.length == 0) return;
-        HashMap<String, Integer> retained = storedAttachments(entries, drafts);
+        var retained = storedAttachments(entries, drafts);
         for (File blob : blobs) {
             String id = blob.getName().substring(0, blob.getName().indexOf('.'));
             if (!retained.containsKey(id)) blob.delete();

@@ -43,6 +43,9 @@ public final class PinbaoRegression extends Instrumentation {
     private boolean articleImagesOnly;
     private boolean managementOnly;
     private boolean interfaceOnly;
+    private boolean attachmentsOnly;
+    private boolean attachmentLimitOnly;
+    private boolean webExportOnly;
     private String reportTrashTimings = "";
 
     @Override public void onCreate(Bundle arguments) {
@@ -54,6 +57,9 @@ public final class PinbaoRegression extends Instrumentation {
         articleImagesOnly = arguments != null && "article-images".equals(arguments.getString("scope"));
         managementOnly = arguments != null && "management".equals(arguments.getString("scope"));
         interfaceOnly = arguments != null && "interface".equals(arguments.getString("scope"));
+        attachmentsOnly = arguments != null && "attachments".equals(arguments.getString("scope"));
+        attachmentLimitOnly = arguments != null && "attachment-limit".equals(arguments.getString("scope"));
+        webExportOnly = arguments != null && "web-export".equals(arguments.getString("scope"));
         start();
     }
 
@@ -61,7 +67,13 @@ public final class PinbaoRegression extends Instrumentation {
         Bundle report = new Bundle();
         try {
             Vault vault = Vault.get(getTargetContext());
-            if (interfaceOnly) {
+            if (webExportOnly) {
+                webExport(vault, UUID.randomUUID().toString());
+            } else if (attachmentLimitOnly) {
+                mediaSizeLimit(vault, UUID.randomUUID().toString());
+            } else if (attachmentsOnly) {
+                localAttachments(vault, UUID.randomUUID().toString());
+            } else if (interfaceOnly) {
                 cardInterface(vault, UUID.randomUUID().toString());
             } else if (managementOnly) {
                 cardManagement(vault, UUID.randomUUID().toString());
@@ -86,7 +98,7 @@ public final class PinbaoRegression extends Instrumentation {
             }
             var config = getTargetContext().getResources().getConfiguration();
             int dpi = getTargetContext().getResources().getDisplayMetrics().densityDpi;
-            String suite = interfaceOnly ? "card interface" : managementOnly ? "card management" : articleImagesOnly ? "article image round trip" : markdownMediaOnly ? "Markdown media"
+            String suite = webExportOnly ? "offline web ZIP" : attachmentLimitOnly ? "100 MiB attachment limit" : attachmentsOnly ? "local attachments" : interfaceOnly ? "card interface" : managementOnly ? "card management" : articleImagesOnly ? "article image round trip" : markdownMediaOnly ? "Markdown media"
                     : cardsOnly ? "shared cards" : linksOnly ? "URL and video preview"
                     : (contentOnly ? "" : "Pinbao, ") + "content editing, previews, and shared cards";
             report.putString("stream", "PASS " + suite + " at " + config.screenWidthDp
@@ -95,6 +107,573 @@ public final class PinbaoRegression extends Instrumentation {
         } catch (Throwable error) {
             report.putString("stream", android.util.Log.getStackTraceString(error));
             finish(Activity.RESULT_CANCELED, report);
+        }
+    }
+
+    private void webExport(Vault vault, String marker) throws Exception {
+        var resolver = getTargetContext().getContentResolver();
+        String filename = "驗收網頁-" + marker + ".zip";
+        var values = new android.content.ContentValues();
+        values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, filename);
+        values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/zip");
+        var destination = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+        check(destination != null, "web export destination");
+        Draft created = vault.createDraft("網頁輸出 " + marker);
+        MainActivity screen = null;
+        ArrayList<String> fixtures = new ArrayList<>();
+        try {
+            var image = android.graphics.Bitmap.createBitmap(4, 4, android.graphics.Bitmap.Config.ARGB_8888);
+            image.eraseColor(Color.BLUE);
+            var png = new java.io.ByteArrayOutputStream();
+            image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, png);
+            image.recycle();
+            Vault.Entry picture = vault.addAttachment("image/png", "封面.png", png.toByteArray(), false, "");
+            fixtures.add(picture.id());
+            Vault.Entry video;
+            try (var input = getContext().getAssets().open("local-media/blue.mp4")) {
+                video = vault.saveMedia("video/mp4", "影片 & 範例.mp4", input, false, "", null, false).entry();
+            }
+            fixtures.add(video.id());
+            Vault.Entry audio;
+            try (var input = getContext().getAssets().open("local-media/tone.mp3")) {
+                audio = vault.saveMedia("audio/mpeg", "音訊.mp3", input, false, "", null, false).entry();
+            }
+            fixtures.add(audio.id());
+            String markdown = "## 從剪輯到文章\n\n- [x] 排好順序\n\n"
+                    + "[資料來源](https://example.com/)\n\n![遠端圖](https://example.com/track.png)\n\n"
+                    + "<script>alert(1)</script>\n\n[危險網址](javascript:alert%281%29)";
+            Draft withText = vault.updateDraft(created, created.withContent(created.title(),
+                    List.of(Draft.Block.text(Draft.Block.Kind.TEXT.mime, markdown, TextFormat.MARKDOWN_CARD))));
+            Draft article = vault.addDraftClips(withText.id(), List.of(picture.id(), audio.id(), video.id(), video.id()), false);
+
+            var raw = new java.io.ByteArrayOutputStream();
+            Article.writeZip(vault, article, raw);
+            try (var zip = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(raw.toByteArray()))) {
+                check(zip.getNextEntry().getName().equals("article.md")
+                        && new String(readBytes(zip), StandardCharsets.UTF_8).contains("下載影片"), "Markdown ZIP remains portable");
+            }
+
+            var webBytes = new java.io.ByteArrayOutputStream();
+            Article.writeZip(vault, article, webBytes, Article.ZipFormat.WEB);
+            try (var zip = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(webBytes.toByteArray()))) {
+                check(zip.getNextEntry().getName().equals("index.html"), "web archive is valid before picker integration");
+            }
+
+            screen = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            MainActivity ui = screen;
+            await(() -> onMain(() -> ui.canAct() && action(ui, "拼報") != null), "export fixture ready");
+            onMain(() -> action(ui, "拼報").performClick());
+            await(() -> onMain(() -> ui.canAct() && named(root(ui), article.title()) != null), "web export draft on shelf");
+            onMain(() -> button((View) named(root(ui), article.title()).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> ui.canAct() && action(ui, "匯出 ZIP") != null), "export toolbar");
+            onMain(() -> action(ui, "匯出 ZIP").performClick());
+            onMain(() -> choose(dialog(ui).getListView(), "網頁 ZIP"));
+            await(() -> onMain(() -> dialog(ui) != null && named(dialogRoot(ui), "匯出網頁 ZIP") != null),
+                    "web export confirmation explains how to open it");
+
+            var filter = new android.content.IntentFilter(Intent.ACTION_CREATE_DOCUMENT);
+            filter.addDataType("application/zip");
+            filter.addCategory(Intent.CATEGORY_OPENABLE);
+            ActivityMonitor monitor = addMonitor(filter, new ActivityResult(Activity.RESULT_OK,
+                    new Intent().setData(destination)), true);
+            try {
+                onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+                await(() -> monitor.getHits() == 1, "create-document result delivered");
+                java.util.Map<String, byte[]> entries = new java.util.HashMap<>();
+                await(() -> {
+                    try (var input = resolver.openInputStream(destination);
+                         var zip = new java.util.zip.ZipInputStream(input)) {
+                        entries.clear();
+                        for (java.util.zip.ZipEntry file; (file = zip.getNextEntry()) != null;) {
+                            entries.put(file.getName(), readBytes(zip));
+                        }
+                        return entries.size() == 4;
+                    } catch (java.io.IOException pending) {
+                        return false;
+                    }
+                }, "web ZIP contains one HTML page and three unique files");
+                check(monitor.getHits() == 1, "web export opens the ZIP picker once");
+                String html = new String(entries.get("index.html"), StandardCharsets.UTF_8);
+                var page = org.jsoup.Jsoup.parse(html);
+                check(page.title().equals(article.title()) && page.selectFirst("h2").text().equals("從剪輯到文章")
+                        && page.select("input[checked][disabled]").size() == 1, "body and tasks render as HTML");
+                check(page.select("audio[controls]").size() == 1 && page.select("video[controls]").size() == 2
+                        && page.select("video").get(0).attr("src").equals(page.select("video").get(1).attr("src")),
+                        "browser players share repeated video payloads");
+                for (var asset : page.select("img[src], audio[src], video[src]")) {
+                    check(entries.containsKey(asset.attr("src")), "embedded media refers to a bundled relative path");
+                }
+                check(page.select("img[src]").size() == 1 && page.select("a[href=https://example.com/]").size() == 1
+                        && page.select("script, a[href^=javascript:]").isEmpty()
+                        && page.select("meta[http-equiv=Content-Security-Policy]").size() == 1,
+                        "offline page packages local images, retains links, and escapes active markup");
+            } finally {
+                removeMonitor(monitor);
+            }
+        } finally {
+            if (screen != null) runOnMainSync(screen::finish);
+            vault.deleteDraft(vault.draft(created.id()));
+            vault.deleteClips(Set.copyOf(fixtures));
+            resolver.delete(destination, null, null);
+        }
+    }
+
+    private void mediaSizeLimit(Vault vault, String marker) throws Exception {
+        int limit = 100 * 1024 * 1024;
+        Vault.Entry exact;
+        try (var input = silentWave(limit)) {
+            exact = vault.saveMedia("audio/wav", marker + ".wav", input, false, "", null, false).entry();
+        }
+        try {
+            check(exact.bytes() == limit, "exactly 100 MiB imports");
+            try (var source = vault.mediaReader(exact.id())) {
+                check(source.getSize() == limit && source.readAt(limit - 8L, new byte[8], 0, 8) == 8,
+                        "seek to the end of the encrypted 100 MiB file");
+            }
+            java.io.File folder = new java.io.File(getTargetContext().getNoBackupFilesDir(), "vault");
+            Set<String> before = Set.of(folder.list());
+            try (var input = silentWave(limit + 2)) {
+                vault.saveMedia("audio/wav", marker + "-oversize.wav", input, false, "", null, false);
+                throw new AssertionError("a file over 100 MiB must be rejected");
+            } catch (Vault.Limit expected) {
+                check(expected.getMessage().contains("100 MiB") && before.equals(Set.of(folder.list())),
+                        "oversized import leaves no staged file");
+            }
+        } finally {
+            vault.deleteClips(Set.of(exact.id()));
+        }
+    }
+
+    private static java.io.InputStream silentWave(int length) {
+        var header = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        header.put("RIFF".getBytes(StandardCharsets.US_ASCII)).putInt(length - 8)
+                .put("WAVEfmt ".getBytes(StandardCharsets.US_ASCII)).putInt(16).putShort((short) 1).putShort((short) 1)
+                .putInt(44_100).putInt(88_200).putShort((short) 2).putShort((short) 16)
+                .put("data".getBytes(StandardCharsets.US_ASCII)).putInt(length - 44);
+        return new java.io.InputStream() {
+            private int position;
+            @Override public int read() {
+                if (position == length) return -1;
+                int value = position < header.capacity() ? header.get(position) & 0xff : 0;
+                position++;
+                return value;
+            }
+
+            @Override public int read(byte[] data, int offset, int count) {
+                if (count == 0) return 0;
+                if (position == length) return -1;
+                int size = Math.min(count, length - position);
+                int copied = Math.max(0, Math.min(size, header.capacity() - position));
+                if (copied > 0) System.arraycopy(header.array(), position, data, offset, copied);
+                Arrays.fill(data, offset + copied, offset + size, (byte) 0);
+                position += size;
+                return size;
+            }
+        };
+    }
+
+    private void localAttachments(Vault vault, String marker) throws Exception {
+        attachmentPreflight();
+        encryptedMediaRecords();
+        consolidateLegacyFiles();
+        sharedPinbaoFiles(vault, marker);
+        var resolver = getTargetContext().getContentResolver();
+        String audioName = "播放驗收-" + marker + ".mp3";
+        var values = new android.content.ContentValues();
+        values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, audioName);
+        values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "audio/mpeg");
+        var audioFile = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+        check(audioFile != null, "local audio picker fixture");
+        MainActivity screen = null;
+        ArrayList<String> fixtures = new ArrayList<>();
+        String publicVideo = "影片-" + marker + ".mp4";
+        String privateName = "私密-" + marker + ".m4a";
+        try {
+            try (var output = resolver.openOutputStream(audioFile);
+                 var input = getContext().getAssets().open("local-media/tone.mp3")) {
+                byte[] buffer = new byte[4096];
+                for (int count; (count = input.read(buffer)) != -1;) output.write(buffer, 0, count);
+            }
+            Vault.Entry video;
+            try (var input = getContext().getAssets().open("local-media/blue.mp4")) {
+                video = vault.saveMedia("video/mp4", publicVideo, input, false, "", null, false).entry();
+            }
+            fixtures.add(video.id());
+            Vault.Entry fallback;
+            try (var input = getContext().getAssets().open("local-media/black-midpoint.mp4")) {
+                fallback = vault.saveMedia("video/mp4", marker + "-fallback.mp4", input, false, "", null, false).entry();
+            }
+            try {
+                var cover = VideoCover.load(vault, fallback.id());
+                check(cover != null, "a black midpoint falls back to another frame");
+                int pixel = cover.getPixel(cover.getWidth() / 2, cover.getHeight() / 2);
+                cover.recycle();
+                check(Color.green(pixel) > 180 && Color.red(pixel) < 60 && Color.blue(pixel) < 60,
+                        "the 25% frame is chosen before the 75% frame");
+            } finally {
+                vault.deleteClips(Set.of(fallback.id()));
+            }
+            Vault.Entry secret;
+            try (var input = getContext().getAssets().open("local-media/tone.m4a")) {
+                secret = vault.saveMedia("audio/mp4", privateName, input, true, "", null, false).entry();
+            }
+            fixtures.add(secret.id());
+            check(video.canAddToPinbao() && secret.canAddToPinbao(), "local media is available to Pinbao");
+            screen = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            MainActivity ui = screen;
+            await(() -> onMain(() -> ui.canAct() && action(ui, "匯入附件") != null
+                    && root(ui).findViewWithTag(video.id()) != null), "attachments ready");
+
+            var picker = new android.content.IntentFilter(Intent.ACTION_OPEN_DOCUMENT);
+            picker.addDataType("*/*");
+            picker.addCategory(Intent.CATEGORY_OPENABLE);
+            ActivityMonitor monitor = addMonitor(picker, new ActivityResult(Activity.RESULT_OK,
+                    new Intent().setData(audioFile)), true);
+            try {
+                onMain(() -> action(ui, "匯入附件").performClick());
+                await(() -> onMain(() -> dialog(ui) != null
+                        && named(dialogRoot(ui), "收錄剪輯") != null), "document picker opens capture confirmation");
+                onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+                await(() -> onMain(() -> ui.canAct() && named(root(ui), audioName) != null),
+                        "selected MP3 imported from the document URI");
+                check(monitor.getHits() == 1, "picker launched once");
+            } finally {
+                removeMonitor(monitor);
+            }
+
+            Vault.Entry audio = vault.list().stream().filter(entry -> entry.content().equals(audioName))
+                    .findFirst().orElseThrow();
+            fixtures.add(audio.id());
+            check(audio.media() && audio.audio() && audio.bytes() > 0, "audio metadata persisted");
+            try (var input = resolver.openInputStream(AttachmentProvider.uri(ui, audio.id()));
+                 var expected = getContext().getAssets().open("local-media/tone.mp3")) {
+                check(Arrays.equals(readBytes(input), readBytes(expected)), "clipboard provider streams original audio");
+            }
+
+            onMain(() -> button(root(ui), "連結").performClick());
+            check(onMain(() -> root(ui).findViewWithTag(video.id()) == null
+                    && root(ui).findViewWithTag(audio.id()) == null), "local media is excluded from URL filters");
+            onMain(() -> button(root(ui), "私密").performClick());
+            check(onMain(() -> {
+                View card = root(ui).findViewWithTag(secret.id());
+                return card != null && described(card, "私密剪輯，查看需要驗證") != null
+                        && named(card, privateName) == null && action(ui, "暫停播放") == null;
+            }), "private media hides the filename and player");
+            onMain(() -> action(ui, "篩選 附件").performClick());
+            check(onMain(() -> root(ui).findViewWithTag(audio.id()) != null
+                    && root(ui).findViewWithTag(video.id()) != null && root(ui).findViewWithTag(secret.id()) == null),
+                    "attachments filter keeps public audio and video");
+
+            runOnMainSync(() -> {
+                View cover = described(root(ui).findViewWithTag(video.id()), "影片縮圖");
+                cover.requestRectangleOnScreen(new android.graphics.Rect(0, 0, cover.getWidth(), cover.getHeight()), true);
+            });
+            await(() -> onMain(() -> described(root(ui).findViewWithTag(video.id()), "影片縮圖")
+                    instanceof android.widget.ImageView cover && cover.getDrawable() != null),
+                    "visible video shows an offline thumbnail");
+            playLocal(ui, audio.id(), "播放本機音訊");
+            await(() -> onMain(() -> action(ui, "暫停播放") != null), "MP3 starts inline");
+            onMain(() -> action(ui, "暫停播放").performClick());
+            check(onMain(() -> action(ui, "繼續播放") != null), "pause exposes resume");
+            dragMediaProgress(ui);
+            await(() -> onMain(() -> action(ui, "播放進度") instanceof android.widget.SeekBar seek
+                    && seek.getProgress() >= seek.getMax() / 2 && action(ui, "繼續播放") != null),
+                    "dragging the seek bar advances playback without swiping the card");
+            onMain(() -> action(ui, "繼續播放").performClick());
+            playLocal(ui, video.id(), "播放本機影片");
+            await(() -> onMain(() -> {
+                View card = root(ui).findViewWithTag(video.id());
+                return described(card, "暫停播放") != null && find(card, v -> v instanceof android.view.TextureView) != null;
+            }), "MP4 plays into an inline surface");
+            check(onMain(() -> described(root(ui).findViewWithTag(audio.id()), "停止播放") == null),
+                    "starting the second player releases the first");
+            runOnMainSync(() -> ui.onBackPressed());
+            check(onMain(() -> action(ui, "停止播放") == null), "back stops playback before leaving");
+            playLocal(ui, audio.id(), "播放本機音訊");
+            await(() -> onMain(() -> action(ui, "暫停播放") != null), "play again");
+            Draft created = vault.createDraft("附件播放器 " + marker);
+            try {
+                vault.addDraftClips(created.id(), List.of(video.id()), false);
+                onMain(() -> action(ui, "拼報").performClick());
+                check(onMain(() -> action(ui, "停止播放") == null), "leaving the clip screen releases the player");
+                await(() -> onMain(() -> ui.canAct() && named(root(ui), created.title()) != null), "media draft on shelf");
+                onMain(() -> button((View) named(root(ui), created.title()).getParent(), "開啟").performClick());
+                await(() -> onMain(() -> ui.canAct() && action(ui, "播放本機影片") != null), "Pinbao video playback entry");
+                onMain(() -> action(ui, "播放本機影片").performClick());
+                await(() -> onMain(() -> action(ui, "暫停播放") != null), "local film plays inside Pinbao");
+                onMain(() -> action(ui, "停止播放").performClick());
+            } finally {
+                vault.deleteDraft(vault.draft(created.id()));
+            }
+
+            vault.trashClips(Set.of(audio.id()), false);
+            try {
+                vault.mediaReader(audio.id()).close();
+                throw new AssertionError("trashed files cannot be opened for playback");
+            } catch (java.io.IOException expected) {
+                vault.restoreClips(Set.of(audio.id()));
+            }
+            try (var restored = vault.mediaReader(audio.id())) {
+                check(restored.getSize() == audio.bytes(), "restoring preserves the encrypted media bytes");
+            }
+            vault.trashClips(Set.of(audio.id()), false);
+            vault.purgeClips(Set.of(audio.id()), false);
+            fixtures.remove(audio.id());
+            var vaultDir = new java.io.File(getTargetContext().getNoBackupFilesDir(), "vault");
+            check(!new java.io.File(vaultDir, audio.id() + ".blob").exists(), "purge deletes the encrypted media file");
+        } finally {
+            if (screen != null) runOnMainSync(screen::finish);
+            if (!fixtures.isEmpty()) vault.deleteClips(Set.copyOf(fixtures));
+            resolver.delete(audioFile, null, null);
+        }
+    }
+
+    private void consolidateLegacyFiles() throws Exception {
+        var dir = java.nio.file.Files.createTempDirectory(getTargetContext().getCacheDir().toPath(), "legacy-files-");
+        try {
+            var context = new android.content.ContextWrapper(getTargetContext()) {
+                @Override public java.io.File getNoBackupFilesDir() { return dir.toFile(); }
+            };
+            var constructor = Vault.class.getDeclaredConstructor(android.content.Context.class);
+            constructor.setAccessible(true);
+            Vault old = constructor.newInstance(context);
+            var encrypt = Vault.class.getDeclaredMethod("encrypt", byte[].class, String.class);
+            encrypt.setAccessible(true);
+            var folder = java.nio.file.Files.createDirectory(dir.resolve("vault"));
+            byte[] image = {1, 2, 3, 4};
+            String firstId = UUID.randomUUID().toString();
+            String secondId = UUID.randomUUID().toString();
+            var first = new Vault.Entry(firstId, "image/png", "first.png", 1, image.length, false, false,
+                    false, "", "", "", TextFormat.PLAIN);
+            var second = new Vault.Entry(secondId, "image/png", "second.png", 2, image.length, false, false,
+                    true, "", "", "", TextFormat.PLAIN);
+            for (String id : List.of(firstId, secondId)) {
+                java.nio.file.Files.write(folder.resolve(id + ".blob"), (byte[]) encrypt.invoke(old, image, id));
+            }
+            var firstRow = first.toJson();
+            var secondRow = second.toJson();
+            firstRow.remove("attachmentId");
+            secondRow.remove("attachmentId");
+            Draft draft = new Draft(UUID.randomUUID().toString(), "舊圖片", List.of(Draft.Block.fromClip(second)),
+                    3, false, List.of());
+            JSONObject legacyDraft = draft.toJson();
+            legacyDraft.getJSONArray("blocks").getJSONObject(0).remove("attachmentId");
+            byte[] index = new JSONObject().put("retention", 0)
+                    .put("entries", new JSONArray().put(firstRow).put(secondRow))
+                    .put("drafts", new JSONArray().put(legacyDraft)).toString().getBytes(StandardCharsets.UTF_8);
+            java.nio.file.Files.write(folder.resolve("index.enc"), (byte[]) encrypt.invoke(old, index, "index.v1"));
+
+            Vault migrated = constructor.newInstance(context);
+            check(firstId.equals(migrated.entry(secondId).attachmentId())
+                            && java.nio.file.Files.notExists(folder.resolve(secondId + ".blob")),
+                    "legacy copies consolidate before the redundant file is removed");
+            Draft updated = migrated.draft(draft.id());
+            check(updated.sensitive() && updated.blocks().get(0).sourceId().equals(secondId)
+                            && Arrays.equals(migrated.draftImage(updated, updated.blocks().get(0)), image),
+                    "migration preserves source identity, privacy and readable content");
+            Vault reopened = constructor.newInstance(context);
+            check(Arrays.equals(reopened.attachmentData(secondId), image), "migrated reference survives restarting");
+        } finally {
+            try (var files = java.nio.file.Files.walk(dir)) {
+                for (var path : files.sorted(java.util.Comparator.reverseOrder()).toArray(java.nio.file.Path[]::new)) {
+                    java.nio.file.Files.delete(path);
+                }
+            }
+        }
+    }
+
+    private void sharedPinbaoFiles(Vault vault, String marker) throws Exception {
+        byte[] payload;
+        try (var input = getContext().getAssets().open("local-media/blue.mp4")) {
+            byte[] video = readBytes(input);
+            byte[] identity = marker.getBytes(StandardCharsets.US_ASCII);
+            payload = java.nio.ByteBuffer.allocate(video.length + 8 + identity.length)
+                    .put(video).putInt(8 + identity.length).putInt(0x66726565).put(identity).array();
+        }
+        Vault.Entry original = vault.saveMedia("video/mp4", "source.mp4",
+                new java.io.ByteArrayInputStream(payload), false, "", null, false).entry();
+        Vault.Entry copy = vault.saveMedia("video/mp4", "different-name.mp4",
+                new java.io.ByteArrayInputStream(payload), true, "", null, true).entry();
+        String firstId = vault.createDraft("附件甲 " + marker).id();
+        String secondId = vault.createDraft("附件乙 " + marker).id();
+        var mediaFile = new java.io.File(getTargetContext().getNoBackupFilesDir(),
+                "vault/" + original.attachmentId() + ".blob");
+        try {
+            check(!original.id().equals(copy.id()) && original.attachmentId().equals(copy.attachmentId())
+                    && copy.sensitive() && !original.sensitive(), "card identity and privacy are independent of the file");
+            check(Vault.Entry.fromJson(copy.toJson()).equals(copy), "shared references survive storage");
+            Draft first = vault.addDraftClips(firstId, List.of(original.id(), original.id()), false);
+            Draft second = vault.addDraftClips(secondId, List.of(copy.id()), true);
+            check(first.blocks().size() == 2 && first.blocks().get(0).attachmentId().equals(copy.attachmentId())
+                    && !first.sensitive() && second.sensitive(), "both drafts share one file and preserve their privacy");
+            vault.trashClips(Set.of(original.id(), copy.id()), true);
+            check(vault.lastAttachments(Set.of(original.id(), copy.id()), null, null).isEmpty(),
+                    "purging sources leaves both draft references");
+            vault.purgeClips(Set.of(original.id(), copy.id()), true, Set.of());
+            try (var reader = vault.draftMedia(first, first.blocks().get(0))) {
+                check(reader.getSize() == original.bytes(), "original remains readable from a draft after purge");
+            }
+            var archive = new java.io.ByteArrayOutputStream();
+            Article.writeZip(vault, first, archive);
+            try (var zip = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(archive.toByteArray()))) {
+                check(zip.getNextEntry().getName().equals("article.md"), "archive includes the Markdown article");
+                String markdown = new String(readBytes(zip), StandardCharsets.UTF_8);
+                String path = zip.getNextEntry().getName();
+                check(path.startsWith("attachments/") && markdown.indexOf(path) != markdown.lastIndexOf(path),
+                        "both relative links refer to a single archive entry");
+                check(Arrays.equals(readBytes(zip), payload) && zip.getNextEntry() == null,
+                        "the ZIP contains one exact media payload");
+            }
+            check(vault.lastAttachments(Set.of(), first, null).isEmpty(), "second article still owns the media");
+            vault.deleteDraft(first, Set.of());
+            check(vault.lastAttachments(Set.of(), second, null).equals(Set.of(copy.attachmentId())),
+                    "last reference requires file deletion confirmation");
+            try {
+                vault.deleteDraft(second, Set.of());
+                throw new AssertionError("file would be lost without confirmation");
+            } catch (Vault.Limit expected) {
+                check(mediaFile.exists() && vault.draft(secondId).equals(second), "unconfirmed deletion keeps both");
+            }
+            vault.deleteDraft(second, Set.of(copy.attachmentId()));
+            check(!mediaFile.exists(), "confirmed last-reference deletion frees the encrypted file");
+        } finally {
+            vault.deleteClips(Set.of(original.id(), copy.id()));
+            for (Draft draft : vault.drafts()) {
+                if (draft.id().equals(firstId) || draft.id().equals(secondId)) vault.deleteDraft(draft);
+            }
+        }
+    }
+
+    private static void attachmentPreflight() throws Exception {
+        long[] reportedSize = {Vault.MAX_AV_ATTACHMENT + 1L};
+        var provider = new android.content.ContentProvider() {
+            @Override public boolean onCreate() { return true; }
+
+            @Override public String getType(android.net.Uri uri) { return "video/mp4"; }
+
+            @Override public android.database.Cursor query(android.net.Uri uri, String[] columns, String selection,
+                                                            String[] args, String order) {
+                var cursor = new android.database.MatrixCursor(columns);
+                cursor.addRow(new Object[]{"選取的影片.mp4", reportedSize[0] < 0 ? null : reportedSize[0]});
+                return cursor;
+            }
+
+            @Override public android.os.ParcelFileDescriptor openFile(android.net.Uri uri, String mode) {
+                throw new AssertionError("preflight must never open the content stream");
+            }
+
+            @Override public android.net.Uri insert(android.net.Uri uri, android.content.ContentValues values) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override public int delete(android.net.Uri uri, String selection, String[] args) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override public int update(android.net.Uri uri, android.content.ContentValues values,
+                                        String selection, String[] args) {
+                throw new UnsupportedOperationException();
+            }
+        };
+        var resolver = android.content.ContentResolver.wrap(provider);
+        var file = android.net.Uri.parse("content://test.attachments/video");
+        try {
+            MainActivity.attachmentInfo(resolver, file, null);
+            throw new AssertionError("known oversized files must fail at metadata preflight");
+        } catch (Vault.Limit error) {
+            check(error.getMessage().contains("100 MiB"), "preflight reports the size limit");
+        }
+        reportedSize[0] = Vault.MAX_AV_ATTACHMENT;
+        check(MainActivity.attachmentInfo(resolver, file, null).name().equals("選取的影片.mp4"),
+                "a file exactly at the limit can proceed");
+        reportedSize[0] = -1;
+        check(MainActivity.attachmentInfo(resolver, file, null).mime().equals("video/mp4"),
+                "a file with unknown size can proceed to the streaming limit");
+    }
+
+    private void dragMediaProgress(MainActivity ui) throws Exception {
+        runOnMainSync(() -> {
+            View seek = action(ui, "播放進度");
+            seek.requestRectangleOnScreen(new android.graphics.Rect(0, 0, seek.getWidth(), seek.getHeight()), true);
+        });
+        await(() -> onMain(() -> {
+            View seek = action(ui, "播放進度");
+            android.graphics.Rect visible = new android.graphics.Rect();
+            return seek != null && seek.getGlobalVisibleRect(visible) && visible.height() == seek.getHeight();
+        }), "whole seek bar is visible");
+        Point[] points = onMain(() -> {
+            View seek = action(ui, "播放進度");
+            Point middle = center(seek);
+            float move = seek.getWidth() * .28f;
+            return new Point[]{new Point(middle.x() - move, middle.y()), new Point(middle.x() + move, middle.y())};
+        });
+        long down = SystemClock.uptimeMillis();
+        dragEvent(down, MotionEvent.ACTION_DOWN, points[0]);
+        for (int step = 1; step <= 4; step++) {
+            SystemClock.sleep(45);
+            float x = points[0].x() + (points[1].x() - points[0].x()) * step / 4f;
+            dragEvent(down, MotionEvent.ACTION_MOVE, new Point(x, points[0].y()));
+        }
+        dragEvent(down, MotionEvent.ACTION_UP, points[1]);
+    }
+
+    private static byte[] readBytes(java.io.InputStream input) throws java.io.IOException {
+        var bytes = new java.io.ByteArrayOutputStream();
+        byte[] buffer = new byte[4096];
+        for (int count; (count = input.read(buffer)) != -1;) bytes.write(buffer, 0, count);
+        return bytes.toByteArray();
+    }
+
+    private void playLocal(MainActivity ui, String id, String action) {
+        runOnMainSync(() -> {
+            View control = described(root(ui).findViewWithTag(id), action);
+            control.requestRectangleOnScreen(new android.graphics.Rect(0, 0, control.getWidth(), control.getHeight()), true);
+            control.performClick();
+        });
+    }
+
+    private void encryptedMediaRecords() throws Exception {
+        var key = new javax.crypto.spec.SecretKeySpec(new byte[32], "AES");
+        String id = UUID.randomUUID().toString();
+        var file = java.io.File.createTempFile("media-regression", ".enc", getTargetContext().getCacheDir());
+        byte[] plain = new byte[512 * 1024 + 17];
+        new java.util.Random(123).nextBytes(plain);
+        try {
+            int bytes = EncryptedMedia.write(file, new java.io.ByteArrayInputStream(plain), key, id, plain.length);
+            check(bytes == plain.length && file.length() > bytes, "size limit accepts its exact boundary");
+            try (var input = new EncryptedMedia.Reader(file, key, id, bytes)) {
+                byte[] across = new byte[20];
+                int start = 256 * 1024 - 10;
+                check(input.readAt(start, across, 0, across.length) == across.length
+                        && Arrays.equals(across, Arrays.copyOfRange(plain, start, start + across.length)),
+                        "a seek spans authenticated records without changing bytes");
+                check(input.readAt(bytes - 5, across, 0, across.length) == 5
+                        && input.readAt(bytes, across, 0, across.length) == -1, "last partial record and EOF");
+            }
+            try (var damaged = new java.io.RandomAccessFile(file, "rw")) {
+                int first = damaged.read();
+                damaged.seek(0);
+                damaged.write(first ^ 1);
+            }
+            try (var input = new EncryptedMedia.Reader(file, key, id, bytes)) {
+                try {
+                    input.readAt(0, new byte[1], 0, 1);
+                    throw new AssertionError("tampered record must fail authentication");
+                } catch (java.io.IOException expected) {
+                    check(expected.getCause() instanceof java.security.GeneralSecurityException,
+                            "no unauthenticated bytes are returned");
+                }
+            }
+            try {
+                EncryptedMedia.write(file, new java.io.ByteArrayInputStream(plain), key, id, plain.length - 1);
+                throw new AssertionError("stream larger than its limit must be rejected");
+            } catch (Vault.Limit expected) {
+                check(expected.getMessage().contains("100 MiB"), "clear error for oversized media");
+            }
+        } finally {
+            file.delete();
         }
     }
 
@@ -479,6 +1058,7 @@ public final class PinbaoRegression extends Instrumentation {
             check(onMain(() -> named(root(ui), "已選 0 張") != null), "group deselection clears all members");
             onMain(() -> action(ui, "管理串聯，未選，選取整組").performClick());
             onMain(() -> action(ui, "刪除選取卡片").performClick());
+            await(() -> onMain(() -> dialog(ui) != null), "Pinbao batch deletion confirmation");
             onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
             await(() -> onMain(() -> ui.canAct() && action(ui, "退出多選") == null), "Pinbao batch deletion finishes");
             check(vault.draft(draft.id()).blocks().isEmpty() && vault.entry(keep.id()) != null,
@@ -567,7 +1147,7 @@ public final class PinbaoRegression extends Instrumentation {
             for (int attempt = 0; attempt < 3; attempt++) {
                 if (attempt == 1) {
                     onMain(() -> clipAction(ui, source.content(), "複製").performClick());
-                    onMain(() -> button(root(ui), "圖片").performClick());
+                    onMain(() -> action(ui, "篩選 附件").performClick());
                 }
                 captureFromClipboard(ui);
                 await(() -> onMain(() -> {
@@ -1761,6 +2341,7 @@ public final class PinbaoRegression extends Instrumentation {
             onMain(() -> body(activity, "排序項目 0").performLongClick());
             onMain(() -> body(activity, "排序項目 1").performClick());
             onMain(() -> action(activity, "刪除選取卡片").performClick());
+            await(() -> onMain(() -> dialog(activity) != null), "Pinbao deletion confirmation");
             runOnMainSync(() -> dialog(activity).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
             await(() -> storedOrder(vault, draft.id(), blocks.get(2), blocks.get(3)) && onMain(activity::canAct),
                     "batch delete removes only selected cards");
