@@ -752,6 +752,27 @@ final class Vault {
         return draft(current.id());
     }
 
+    synchronized Draft saveDraftMarkdown(String draftId, boolean wasSensitive, Draft.Block original,
+                                         Draft.Block replacement, boolean inserting, boolean atStart) throws Exception {
+        Draft current = draft(draftId);
+        if (current.sensitive() && !wasSensitive) {
+            throw new Limit("拼報已改為私密。請先複製內文，再重新開啟拼報。");
+        }
+        List<Draft.Block> blocks = current.blocks();
+        String conflict = "區塊已變更或移除。請先複製內文，再重新開啟拼報。";
+        for (int index = 0; index < blocks.size(); index++) {
+            Draft.Block block = blocks.get(index);
+            if (!block.id().equals(original.id())) continue;
+            if (block.equals(replacement)) return current;
+            if (inserting || !block.equals(original)) throw new Limit(conflict);
+            ArrayList<Draft.Block> next = new ArrayList<>(blocks);
+            next.set(index, replacement);
+            return updateDraft(current, current.withContent(current.title(), next));
+        }
+        if (!inserting) throw new Limit(conflict);
+        return updateDraft(current, current.withInsertedBlocks(List.of(replacement), atStart));
+    }
+
     synchronized Draft removeDraftBlocks(Draft draft, Set<String> blocks, boolean verified, Set<String> confirmed)
             throws Exception {
         checkRemoval(confirmed, lastAttachments(Set.of(), draft, blocks));

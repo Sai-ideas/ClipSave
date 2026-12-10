@@ -165,6 +165,7 @@ public final class MainActivity extends Activity {
         if (markdownPreview != null) markdownPreview.resumeMedia();
         if (!locked && !workspace.active()) refresh();
         workspace.resumeShelf();
+        workspace.resumeMarkdownSave();
         if (root != null) root.post(workspace::loadVisiblePreviews);
         resumePrivateAction();
         workspace.resumeExport();

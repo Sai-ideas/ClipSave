@@ -46,6 +46,7 @@ public final class PinbaoRegression extends Instrumentation {
     private boolean attachmentsOnly;
     private boolean attachmentLimitOnly;
     private boolean webExportOnly;
+    private boolean markdownSaveOnly;
     private String reportTrashTimings = "";
 
     @Override public void onCreate(Bundle arguments) {
@@ -60,6 +61,7 @@ public final class PinbaoRegression extends Instrumentation {
         attachmentsOnly = arguments != null && "attachments".equals(arguments.getString("scope"));
         attachmentLimitOnly = arguments != null && "attachment-limit".equals(arguments.getString("scope"));
         webExportOnly = arguments != null && "web-export".equals(arguments.getString("scope"));
+        markdownSaveOnly = arguments != null && "markdown-save".equals(arguments.getString("scope"));
         start();
     }
 
@@ -67,7 +69,9 @@ public final class PinbaoRegression extends Instrumentation {
         Bundle report = new Bundle();
         try {
             Vault vault = Vault.get(getTargetContext());
-            if (webExportOnly) {
+            if (markdownSaveOnly) {
+                markdownSave(vault, UUID.randomUUID().toString());
+            } else if (webExportOnly) {
                 webExport(vault, UUID.randomUUID().toString());
             } else if (attachmentLimitOnly) {
                 mediaSizeLimit(vault, UUID.randomUUID().toString());
@@ -98,7 +102,7 @@ public final class PinbaoRegression extends Instrumentation {
             }
             var config = getTargetContext().getResources().getConfiguration();
             int dpi = getTargetContext().getResources().getDisplayMetrics().densityDpi;
-            String suite = webExportOnly ? "offline web ZIP" : attachmentLimitOnly ? "100 MiB attachment limit" : attachmentsOnly ? "local attachments" : interfaceOnly ? "card interface" : managementOnly ? "card management" : articleImagesOnly ? "article image round trip" : markdownMediaOnly ? "Markdown media"
+            String suite = markdownSaveOnly ? "Pinbao Markdown saving" : webExportOnly ? "offline web ZIP" : attachmentLimitOnly ? "100 MiB attachment limit" : attachmentsOnly ? "local attachments" : interfaceOnly ? "card interface" : managementOnly ? "card management" : articleImagesOnly ? "article image round trip" : markdownMediaOnly ? "Markdown media"
                     : cardsOnly ? "shared cards" : linksOnly ? "URL and video preview"
                     : (contentOnly ? "" : "Pinbao, ") + "content editing, previews, and shared cards";
             report.putString("stream", "PASS " + suite + " at " + config.screenWidthDp
@@ -107,6 +111,78 @@ public final class PinbaoRegression extends Instrumentation {
         } catch (Throwable error) {
             report.putString("stream", android.util.Log.getStackTraceString(error));
             finish(Activity.RESULT_CANCELED, report);
+        }
+    }
+
+    private void markdownSave(Vault vault, String marker) throws Exception {
+        Draft created = vault.createDraft("儲存測試 " + marker);
+        MainActivity ui = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        String longText = "長文 " + marker + "\n\n" + "舊內容 ".repeat(960);
+        try {
+            await(() -> onMain(() -> ui.canAct() && action(ui, "拼報") != null), "Markdown fixture is ready");
+            onMain(() -> action(ui, "拼報").performClick());
+            await(() -> onMain(() -> ui.canAct() && named(root(ui), created.title()) != null), "Pinbao shelf");
+            onMain(() -> button((View) named(root(ui), created.title()).getParent(), "開啟").performClick());
+            await(() -> onMain(() -> ui.canAct() && action(ui, "新增區塊") != null), "Pinbao editor");
+            onMain(() -> action(ui, "新增區塊").performClick());
+            selectPickerRow(ui, "Markdown");
+            runOnMainSync(() -> {
+                editInput(ui).setText(longText);
+                ui.onPause();
+            });
+            await(() -> draftContains(vault, created.id(), longText), "autosave writes the new block before resume");
+            runOnMainSync(ui::onResume);
+            await(() -> onMain(() -> ui.canAct() && dialog(ui) == null && named(root(ui), longText) != null),
+                    "resume applies the successful autosave and closes the editor");
+            Draft autosaved = vault.draft(created.id());
+            check(autosaved.blocks().size() == 1, "one insertion after background autosave");
+
+            onMain(() -> cardAction(ui, longText, "卡片選項").performClick());
+            onMain(() -> choose(dialog(ui).getListView(), "編輯"));
+            String updated = "返回儲存 " + marker;
+            runOnMainSync(() -> editInput(ui).setText(updated));
+            Draft renamed = vault.updateDraft(autosaved, autosaved.withContent("更名 " + marker, autosaved.blocks()));
+            runOnMainSync(() -> {
+                var editor = dialog(ui);
+                editor.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,
+                        android.view.KeyEvent.KEYCODE_BACK));
+                editor.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_UP,
+                        android.view.KeyEvent.KEYCODE_BACK));
+            });
+            await(() -> onMain(() -> ui.canAct() && dialog(ui) == null && named(root(ui), updated) != null),
+                    "Back saves even when the draft title has changed");
+            Draft saved = vault.draft(created.id());
+            check(saved.title().equals(renamed.title()) && saved.blocks().size() == 1
+                    && saved.blocks().get(0).id().equals(autosaved.blocks().get(0).id()),
+                    "editing keeps the current title and the original block identity");
+
+            onMain(() -> cardAction(ui, updated, "卡片選項").performClick());
+            onMain(() -> choose(dialog(ui).getListView(), "編輯"));
+            String conflicting = "另一處的內容 " + marker;
+            Draft revised = vault.updateDraft(saved, saved.withContent(saved.title(),
+                    List.of(saved.blocks().get(0).withContent(conflicting))));
+            String unsaved = "保留這段輸入 " + marker;
+            runOnMainSync(() -> {
+                editInput(ui).setText(unsaved);
+                dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            });
+            await(() -> onMain(() -> ui.canAct() && dialog(ui) != null && editInput(ui).isEnabled()
+                    && editInput(ui).getText().toString().equals(unsaved)), "a conflicting save keeps the editable input");
+            check(vault.draft(created.id()).equals(revised), "a conflicting save preserves the stored version");
+            onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            await(() -> onMain(() -> dialogField(ui, "overlay") != null), "discard warning for unsaved changes");
+        } finally {
+            runOnMainSync(ui::finish);
+            vault.deleteDraft(vault.draft(created.id()));
+        }
+    }
+
+    private static boolean draftContains(Vault vault, String draftId, String body) {
+        try {
+            return vault.draft(draftId).blocks().stream().anyMatch(block -> block.content().equals(body));
+        } catch (Exception error) {
+            throw new AssertionError(error);
         }
     }
 

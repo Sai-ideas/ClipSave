@@ -60,6 +60,7 @@ final class DraftWorkspace {
     private boolean reloadShelf;
     private Draft current;
     private Export export;
+    private Opened savedMarkdown;
     private LinearLayout page;
     private LinearLayout editorBar;
     private final CardSelection selection = new CardSelection();
@@ -104,6 +105,13 @@ final class DraftWorkspace {
 
     void resumeShelf() {
         if (active && reloadShelf && activity.canAct()) openShelf();
+    }
+
+    void resumeMarkdownSave() {
+        if (savedMarkdown == null || !activity.canAct()) return;
+        Opened saved = savedMarkdown;
+        savedMarkdown = null;
+        if (current != null && current.id().equals(saved.draft().id())) renderDraft(saved);
     }
 
     boolean goBack() {
@@ -375,6 +383,7 @@ final class DraftWorkspace {
 
     private void renderDraft(Draft draft, Position position, Set<String> differences,
                              boolean keepPreview) {
+        savedMarkdown = null;
         activity.localMedia.stop();
         boolean sameDraft = active && current != null && current.id().equals(draft.id()) && page != null;
         int offset = position != null ? position.scrollY()
@@ -541,6 +550,7 @@ final class DraftWorkspace {
     }
 
     private void resetEditorMode() {
+        savedMarkdown = null;
         reading = false;
         draftImages.clear();
         sourceDifferences = Collections.emptySet();
@@ -918,7 +928,7 @@ final class DraftWorkspace {
             case CHECKLIST -> ListCards.edit(activity, "", Checklist.Style.TASKS, draft.sensitive(),
                     (text, style) -> save.accept(text, style.format));
             case WEB -> activity.editCardUrl("", draft.sensitive(), text -> save.accept(text, TextFormat.URL));
-            case TEXT -> editMarkdown(draft, "", TextFormat.MARKDOWN_CARD, Collections.emptyMap(), save);
+            case TEXT -> editMarkdown(draft, Draft.Block.text(kind.mime, "", TextFormat.MARKDOWN_CARD), true);
         }
     }
 
@@ -932,24 +942,34 @@ final class DraftWorkspace {
         } else if (kind == Draft.Block.Kind.WEB) {
             activity.editCardUrl(block.content(), draft.sensitive(), text -> save.accept(text, TextFormat.URL));
         } else if (kind == Draft.Block.Kind.TEXT) {
-            editMarkdown(draft, block.content(), block.format(), block.images(), save);
+            editMarkdown(draft, block, false);
         } else {
             editText("編輯區塊", kind.hint, block.content(), Vault.MAX_TEXT, kind.multiline,
                     text -> save.accept(text, block.format()));
         }
     }
 
-    private void editMarkdown(Draft draft, String original, TextFormat format, Map<String, Vault.ImageRef> images,
-                              BiConsumer<String, TextFormat> save) {
+    private void editMarkdown(Draft draft, Draft.Block block, boolean inserting) {
+        String original = block.content();
+        TextFormat format = block.format();
+        boolean atStart = inserting && insertAtStart();
         ContentEditor editor = new ContentEditor(activity, "輸入 Markdown 內文", original, Vault.MAX_TEXT, true);
-        editor.inlineImages(images);
+        editor.inlineImages(block.images());
         TextFormat editedFormat = format == TextFormat.MARKDOWN_CARD ? format : TextFormat.MARKDOWN;
         editor.enableReading(() -> {
             String value = editor.input.getText().toString();
             return Article.textMarkdown(value, original.equals(value) ? format : editedFormat);
         }, false);
-        editor.show("Markdown", true, draft::sensitive,
-                text -> save.accept(text, original.equals(text) ? format : editedFormat));
+        editor.show("Markdown", true, draft::sensitive, text -> {
+            Draft.Block replacement = block.withText(text, original.equals(text) ? format : editedFormat);
+            editor.input.setEnabled(false);
+            activity.run(() -> editorData(vault.saveDraftMarkdown(draft.id(), draft.sensitive(), block,
+                            replacement, inserting, atStart)), saved -> {
+                        if (current == null || !current.id().equals(draft.id())) return;
+                        savedMarkdown = saved;
+                        resumeMarkdownSave();
+                    }, () -> editor.input.setEnabled(true));
+        });
     }
 
     private void replaceBlock(Draft draft, int index, String content, TextFormat format, Runnable failure) {
