@@ -60,6 +60,7 @@ final class DraftWorkspace {
     private boolean reloadShelf;
     private Draft current;
     private Export export;
+    private Opened savedMarkdown;
     private LinearLayout page;
     private LinearLayout editorBar;
     private final CardSelection selection = new CardSelection();
@@ -69,8 +70,8 @@ final class DraftWorkspace {
     private Position remembered;
     private record Position(String draftId, int scrollY) {}
     private record Opened(Draft draft, Set<String> sourceDifferences) {}
-    private record Export(String id, long updatedAt, boolean sensitive, Uri location) {}
-    private record DeleteTarget(Draft draft, List<Draft> shelf) {}
+    private record Export(String id, long updatedAt, boolean sensitive, Article.ZipFormat format, Uri location) {}
+    private record DeleteTarget(Draft draft, List<Draft> shelf, Set<String> files) {}
 
     DraftWorkspace(MainActivity activity, Vault vault) {
         this.activity = activity;
@@ -104,6 +105,13 @@ final class DraftWorkspace {
 
     void resumeShelf() {
         if (active && reloadShelf && activity.canAct()) openShelf();
+    }
+
+    void resumeMarkdownSave() {
+        if (savedMarkdown == null || !activity.canAct()) return;
+        Opened saved = savedMarkdown;
+        savedMarkdown = null;
+        if (current != null && current.id().equals(saved.draft().id())) renderDraft(saved);
     }
 
     boolean goBack() {
@@ -375,6 +383,8 @@ final class DraftWorkspace {
 
     private void renderDraft(Draft draft, Position position, Set<String> differences,
                              boolean keepPreview) {
+        savedMarkdown = null;
+        activity.localMedia.stop();
         boolean sameDraft = active && current != null && current.id().equals(draft.id()) && page != null;
         int offset = position != null ? position.scrollY()
                 : sameDraft ? ((ScrollView) page.getParent()).getScrollY() : 0;
@@ -534,11 +544,13 @@ final class DraftWorkspace {
     }
 
     void loadVisiblePreviews() {
+        activity.localMedia.checkVisibility();
         if (current != null) draftImages.loadVisible();
         activity.linkPreviews.loadVisible();
     }
 
     private void resetEditorMode() {
+        savedMarkdown = null;
         reading = false;
         draftImages.clear();
         sourceDifferences = Collections.emptySet();
@@ -635,13 +647,15 @@ final class DraftWorkspace {
         if (selected.isEmpty()) return;
         boolean secure = draft.manualLock() || draft.blocks().stream()
                 .anyMatch(block -> selected.contains(block.id()) && block.sensitive());
-        activity.confirmCardDeletion(selected.size(), "所選卡片會從這份拼報移除，來源剪輯會保留。", () ->
-                activity.authorize(secure, "驗證後刪除私密卡片", () -> activity.runForeground(
-                        () -> editorData(vault.removeDraftBlocks(draft, selected, secure)), stored -> {
-                            selection.exit();
-                            if (current != null && current.id().equals(draft.id())) renderDraft(stored);
-                            else if (active) openShelf();
-                        })), draft.sensitive());
+        activity.runForeground(() -> vault.lastAttachments(Set.of(), draft, selected), files ->
+                activity.confirmCardDeletion(selected.size(), "所選卡片會從這份拼報移除，來源剪輯會保留。"
+                                + MainActivity.attachmentDeletionNotice(files), () ->
+                        activity.authorize(secure, "驗證後刪除私密卡片", () -> activity.runForeground(
+                                () -> editorData(vault.removeDraftBlocks(draft, selected, secure, files)), stored -> {
+                                    selection.exit();
+                                    if (current != null && current.id().equals(draft.id())) renderDraft(stored);
+                                    else if (active) openShelf();
+                                })), draft.sensitive()));
     }
 
     private void createGroup(Draft draft) {
@@ -688,7 +702,7 @@ final class DraftWorkspace {
                 ? Article.standaloneWebLink(block.content(), block.format()) : null;
         Button fold = null;
         if (!reading || selecting) {
-            String type = block.image() ? "圖片" : block.listStyle() != null ? "清單" : kind.label;
+            String type = block.image() ? "圖片" : block.media() ? (block.audio() ? "音訊" : "影片") : block.listStyle() != null ? "清單" : kind.label;
             if (block.format() == TextFormat.MARKDOWN_CARD) type = "Markdown";
             if (standalone != null) type = Article.webCardLabel(standalone);
             LinearLayout header = activity.row();
@@ -764,7 +778,7 @@ final class DraftWorkspace {
         body.addView(content, activity.margins(-1, -2, 0, 0));
         item.addView(body, activity.margins(-1, -2, reading ? 0 : 4, 0));
         if (!selecting && (kind == Draft.Block.Kind.TEXT || kind == Draft.Block.Kind.WEB)
-                && !block.image() && LinkPreviewCards.previewUrl(block.content(), block.format()) != null) {
+                && !block.attachment() && LinkPreviewCards.previewUrl(block.content(), block.format()) != null) {
             android.widget.FrameLayout slot = new android.widget.FrameLayout(activity);
             slot.setVisibility(View.GONE);
             item.addView(slot, activity.margins(-1, -2, 6, 0));
@@ -806,7 +820,7 @@ final class DraftWorkspace {
 
     private void cardOptions(Draft draft, int index) {
         Draft.Block block = draft.blocks().get(index);
-        boolean editable = !block.image() && block.kind() != Draft.Block.Kind.DIVIDER;
+        boolean editable = !block.attachment() && block.kind() != Draft.Block.Kind.DIVIDER;
         String[] labels = editable ? new String[]{"編輯", "刪除"} : new String[]{"刪除"};
         activity.show(new AlertDialog.Builder(activity).setTitle("卡片選項")
                 .setItems(labels, (dialog, which) -> {
@@ -862,7 +876,7 @@ final class DraftWorkspace {
         fold.setVisibility(View.INVISIBLE);
         content.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             if (right - left == oldRight - oldLeft) return;
-            boolean foldable = block.expanded() || content instanceof ImageView
+            boolean foldable = block.expanded() || content instanceof ImageView || (block.media() && !block.audio())
                     || (block.listStyle() != null && block.listItems().size() > 3)
                     || exceedsLineLimit(content);
             fold.setVisibility(foldable ? View.VISIBLE : View.INVISIBLE);
@@ -914,7 +928,7 @@ final class DraftWorkspace {
             case CHECKLIST -> ListCards.edit(activity, "", Checklist.Style.TASKS, draft.sensitive(),
                     (text, style) -> save.accept(text, style.format));
             case WEB -> activity.editCardUrl("", draft.sensitive(), text -> save.accept(text, TextFormat.URL));
-            case TEXT -> editMarkdown(draft, "", TextFormat.MARKDOWN_CARD, Collections.emptyMap(), save);
+            case TEXT -> editMarkdown(draft, Draft.Block.text(kind.mime, "", TextFormat.MARKDOWN_CARD), true);
         }
     }
 
@@ -928,24 +942,34 @@ final class DraftWorkspace {
         } else if (kind == Draft.Block.Kind.WEB) {
             activity.editCardUrl(block.content(), draft.sensitive(), text -> save.accept(text, TextFormat.URL));
         } else if (kind == Draft.Block.Kind.TEXT) {
-            editMarkdown(draft, block.content(), block.format(), block.images(), save);
+            editMarkdown(draft, block, false);
         } else {
             editText("編輯區塊", kind.hint, block.content(), Vault.MAX_TEXT, kind.multiline,
                     text -> save.accept(text, block.format()));
         }
     }
 
-    private void editMarkdown(Draft draft, String original, TextFormat format, Map<String, Vault.ImageRef> images,
-                              BiConsumer<String, TextFormat> save) {
+    private void editMarkdown(Draft draft, Draft.Block block, boolean inserting) {
+        String original = block.content();
+        TextFormat format = block.format();
+        boolean atStart = inserting && insertAtStart();
         ContentEditor editor = new ContentEditor(activity, "輸入 Markdown 內文", original, Vault.MAX_TEXT, true);
-        editor.inlineImages(images);
+        editor.inlineImages(block.images());
         TextFormat editedFormat = format == TextFormat.MARKDOWN_CARD ? format : TextFormat.MARKDOWN;
         editor.enableReading(() -> {
             String value = editor.input.getText().toString();
             return Article.textMarkdown(value, original.equals(value) ? format : editedFormat);
         }, false);
-        editor.show("Markdown", true, draft::sensitive,
-                text -> save.accept(text, original.equals(text) ? format : editedFormat));
+        editor.show("Markdown", true, draft::sensitive, text -> {
+            Draft.Block replacement = block.withText(text, original.equals(text) ? format : editedFormat);
+            editor.input.setEnabled(false);
+            activity.run(() -> editorData(vault.saveDraftMarkdown(draft.id(), draft.sensitive(), block,
+                            replacement, inserting, atStart)), saved -> {
+                        if (current == null || !current.id().equals(draft.id())) return;
+                        savedMarkdown = saved;
+                        resumeMarkdownSave();
+                    }, () -> editor.input.setEnabled(true));
+        });
     }
 
     private void replaceBlock(Draft draft, int index, String content, TextFormat format, Runnable failure) {
@@ -1003,13 +1027,13 @@ final class DraftWorkspace {
             if (stored.sensitive() && !draft.sensitive()) {
                 throw new Vault.Limit("拼報已改為私密，請重新開啟拼報清單。");
             }
-            return new DeleteTarget(stored, vault.drafts());
+            return new DeleteTarget(stored, vault.drafts(), vault.lastAttachments(Set.of(), stored, null));
         }, target -> {
             if (!active) renderShelf(target.shelf(), "還沒有拼報。");
             Draft stored = target.draft();
-            activity.confirm("刪除拼報", "將永久刪除「" + stored.title() + "」和其中的區塊。來源剪輯會保留。",
-                    "刪除拼報", () -> activity.run(() -> {
-                        vault.deleteDraft(stored);
+            activity.confirm("刪除拼報", "將永久刪除「" + stored.title() + "」和其中的區塊。來源剪輯會保留。"
+                            + MainActivity.attachmentDeletionNotice(target.files()), "刪除拼報", () -> activity.run(() -> {
+                        vault.deleteDraft(stored, target.files());
                         return vault.drafts();
                     }, drafts -> {
                         preferences.edit().remove(modeKey(stored)).apply();
@@ -1030,7 +1054,7 @@ final class DraftWorkspace {
     private Map<String, Bitmap> loadArticleThumbnails(Draft draft) throws Exception {
         Map<String, Bitmap> images = new HashMap<>();
         for (Draft.Block block : draft.blocks()) {
-            if (!block.image() || images.containsKey(block.sourceId())) continue;
+            if (!block.image() || images.containsKey(block.attachmentId())) continue;
             byte[] bytes;
             try {
                 bytes = vault.draftImage(draft, block);
@@ -1046,7 +1070,7 @@ final class DraftWorkspace {
                     options.inSampleSize *= 2;
                 }
                 options.inJustDecodeBounds = false;
-                images.put(block.sourceId(), BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options));
+                images.put(block.attachmentId(), BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options));
             } finally {
                 Arrays.fill(bytes, (byte) 0);
             }
@@ -1055,6 +1079,20 @@ final class DraftWorkspace {
     }
 
     private View previewBlock(Draft draft, Draft.Block block, boolean expanded) {
+        if (block.media()) {
+            if (selection.active()) return activity.text(block.content(), 16, ink, false);
+            ImageView cover = block.audio() || draft.sensitive() ? null : draftImages.bindVideo(draft, block, vault);
+            LinearLayout content = activity.column();
+            TextView name = activity.text(block.content(), 15, ink, false);
+            name.setMaxLines(1);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            name.setOnLongClickListener(view -> { toggleSelected(draft, block.id()); return true; });
+            content.addView(name);
+            content.addView(activity.localMedia.card(block.audio(), false, cover, expanded ? 144 : 96, slot ->
+                    activity.localMedia.play(slot, block.id(), block.audio(), () -> vault.draftMedia(draft, block)),
+                    () -> toggleSelected(draft, block.id())));
+            return content;
+        }
         if (!block.image()) return textBlock(block);
         ImageView view = draftImages.bind(draft, block, vault, expanded);
         if (!selection.active()) view.setOnClickListener(ignored ->
@@ -1130,21 +1168,30 @@ final class DraftWorkspace {
     }
 
     private void export(Draft draft) {
-        String description = draft.sensitive()
-                ? "ZIP 內的私密文字與圖片可直接讀取。請確認你要把它匯出到選取的位置。"
-                : "ZIP 內含文章的 Markdown 和圖片，可解壓後交給發布平台。";
-        activity.confirm("匯出文章 ZIP", description, "選擇位置", () -> {
+        Article.ZipFormat[] formats = Article.ZipFormat.values();
+        String[] labels = java.util.Arrays.stream(formats).map(format -> format.label).toArray(String[]::new);
+        activity.show(new AlertDialog.Builder(activity).setTitle("匯出格式")
+                .setItems(labels, (dialog, which) -> export(draft, formats[which]))
+                .setNegativeButton("取消", null), draft.sensitive());
+    }
+
+    private void export(Draft draft, Article.ZipFormat format) {
+        String description = format == Article.ZipFormat.WEB
+                ? "解壓後用瀏覽器開啟 index.html，即可閱讀文章及播放本機附件。"
+                : "ZIP 內含 article.md 和附件，可解壓後編輯或交給發布平台。";
+        if (draft.sensitive()) description += "\n\nZIP 內的私密文章和附件可直接讀取。";
+        activity.confirm("匯出" + format.label, description, "選擇位置", () -> {
             if (!activity.canAct() || export != null) return;
-            export = new Export(draft.id(), draft.updatedAt(), draft.sensitive(), null);
+            export = new Export(draft.id(), draft.updatedAt(), draft.sensitive(), format, null);
             Intent picker = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                    .setType("application/zip").putExtra(Intent.EXTRA_TITLE, "clipsave-article.zip");
+                    .setType("application/zip").putExtra(Intent.EXTRA_TITLE, format.filename);
             try {
                 activity.startActivityForResult(picker, EXPORT_REQUEST);
             } catch (RuntimeException error) {
                 cancelExport();
                 activity.toast("無法開啟檔案選擇器。");
             }
-        });
+        }, draft.sensitive());
     }
 
     void exportResult(Uri location) {
@@ -1152,15 +1199,14 @@ final class DraftWorkspace {
             cancelExport();
             return;
         }
-        export = new Export(export.id(), export.updatedAt(), export.sensitive(), location);
+        export = new Export(export.id(), export.updatedAt(), export.sensitive(), export.format(), location);
         resumeExport();
     }
 
     void cancelExport() { export = null; }
 
     void resumeExport() {
-        if (export == null || export.location() == null || !activity.canAct()
-                || !activity.hasWindowFocus()) return;
+        if (export == null || export.location() == null || !activity.canAct()) return;
         Export selected = export;
         export = null;
         activity.run(() -> {
@@ -1170,7 +1216,7 @@ final class DraftWorkspace {
             }
             try (OutputStream output = activity.getContentResolver().openOutputStream(selected.location(), "wt")) {
                 if (output == null) throw new Vault.Limit("無法寫入匯出位置。");
-                Article.writeZip(vault, draft, output);
+                Article.writeZip(vault, draft, output, selected.format());
             }
             return null;
         }, ignored -> activity.toast("文章已匯出。"), null);

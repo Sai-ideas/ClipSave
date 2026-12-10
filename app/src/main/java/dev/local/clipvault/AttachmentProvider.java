@@ -11,6 +11,9 @@ import android.os.HandlerThread;
 import android.os.ParcelFileDescriptor;
 import android.os.ProxyFileDescriptorCallback;
 import android.os.storage.StorageManager;
+import android.system.ErrnoException;
+import android.system.OsConstants;
+import android.webkit.MimeTypeMap;
 import android.provider.OpenableColumns;
 
 import java.io.FileNotFoundException;
@@ -58,7 +61,10 @@ public final class AttachmentProvider extends ContentProvider {
     @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
         if (!"r".equals(mode)) throw new FileNotFoundException("Read-only attachment");
         try {
-            return seekable(getContext(), Vault.get(getContext()).attachmentData(id(uri)));
+            Vault vault = Vault.get(getContext());
+            Vault.Entry entry = vault.attachment(id(uri));
+            if (entry.media()) return seekable(getContext(), vault.mediaReader(entry.id()));
+            return seekable(getContext(), vault.attachmentData(entry.id()));
         } catch (Exception ignored) {
             throw new FileNotFoundException("Attachment unavailable");
         }
@@ -86,6 +92,39 @@ public final class AttachmentProvider extends ContentProvider {
         }
     }
 
+    private static ParcelFileDescriptor seekable(Context context, EncryptedMedia.Reader media) throws IOException {
+        StorageManager storage = context.getSystemService(StorageManager.class);
+        try {
+            return storage.openProxyFileDescriptor(ParcelFileDescriptor.MODE_READ_ONLY,
+                    new ProxyFileDescriptorCallback() {
+                        @Override public long onGetSize() { return media.getSize(); }
+
+                        @Override public int onRead(long offset, int size, byte[] output) throws ErrnoException {
+                            try {
+                                return Math.max(0, media.readAt(offset, output, 0, size));
+                            } catch (IOException error) {
+                                throw new ErrnoException("read", OsConstants.EIO, error);
+                            }
+                        }
+
+                        @Override public void onRelease() {
+                            try {
+                                media.close();
+                            } catch (IOException ignored) {
+                                // The descriptor has already been released.
+                            }
+                        }
+                    }, handler());
+        } catch (IOException | RuntimeException error) {
+            try {
+                media.close();
+            } catch (IOException closeError) {
+                error.addSuppressed(closeError);
+            }
+            throw error;
+        }
+    }
+
     @Override public Uri insert(Uri uri, ContentValues values) { throw new UnsupportedOperationException(); }
     @Override public int delete(Uri uri, String selection, String[] args) { throw new UnsupportedOperationException(); }
     @Override public int update(Uri uri, ContentValues values, String selection, String[] args) {
@@ -95,6 +134,10 @@ public final class AttachmentProvider extends ContentProvider {
     private static String publicName(Vault.Entry entry) {
         if (!entry.sensitive()) return entry.content();
         if (entry.mime().equals("application/pdf")) return "attachment.pdf";
+        if (entry.media()) {
+            String extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(entry.mime());
+            return extension == null ? "attachment" : "attachment." + extension;
+        }
         String subtype = entry.mime().substring("image/".length());
         return "attachment." + (subtype.equals("jpeg") ? "jpg" : subtype);
     }
