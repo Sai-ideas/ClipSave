@@ -204,6 +204,7 @@ final class LinkPreviewCards {
 
     private void play(Card card) {
         if (!activity.canAct() || !card.isAttachedToWindow()) return;
+        activity.localMedia.stop();
         stopPlaying();
         playing = card;
         card.play();

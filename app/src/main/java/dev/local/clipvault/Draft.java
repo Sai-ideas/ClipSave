@@ -138,11 +138,22 @@ record Draft(String id, String title, List<Block> blocks, long updatedAt,
         return new Draft(id, title, blocks, updatedAt, manualLock, next);
     }
 
+    Draft remapAttachments(Map<String, String> replacements) {
+        if (replacements.isEmpty()) return this;
+        List<Block> updated = new ArrayList<>(blocks.size());
+        for (Block block : blocks) {
+            updated.add(new Block(block.id(), block.sourceId(), block.mime(), block.content(), block.bytes(),
+                    block.sensitive(), block.expanded(), block.format(), Vault.remapImages(block.images(), replacements),
+                    replacements.getOrDefault(block.attachmentId(), block.attachmentId())));
+        }
+        return new Draft(id, title, updated, updatedAt, manualLock, groups);
+    }
+
     Draft toggleBlock(int index) {
         ArrayList<Block> next = new ArrayList<>(blocks);
         Block block = next.get(index);
         next.set(index, new Block(block.id(), block.sourceId(), block.mime(), block.content(), block.bytes(),
-                block.sensitive(), !block.expanded(), block.format(), block.images()));
+                block.sensitive(), !block.expanded(), block.format(), block.images(), block.attachmentId()));
         return new Draft(id, title, next, updatedAt, manualLock, groups);
     }
 
@@ -213,14 +224,15 @@ record Draft(String id, String title, List<Block> blocks, long updatedAt,
     }
 
     record Block(String id, String sourceId, String mime, String content, int bytes, boolean sensitive,
-                 boolean expanded, TextFormat format, Map<String, Vault.ImageRef> images) {
+                 boolean expanded, TextFormat format, Map<String, Vault.ImageRef> images, String attachmentId) {
         Block {
             images = Vault.ImageRef.immutable(images);
         }
 
         Block(String id, String sourceId, String mime, String content, int bytes, boolean sensitive,
               boolean expanded, TextFormat format) {
-            this(id, sourceId, mime, content, bytes, sensitive, expanded, format, Collections.emptyMap());
+            this(id, sourceId, mime, content, bytes, sensitive, expanded, format, Collections.emptyMap(),
+                    Vault.supportsImport(mime) ? sourceId : "");
         }
 
         static final String PARAGRAPH = "text/plain";
@@ -261,10 +273,16 @@ record Draft(String id, String title, List<Block> blocks, long updatedAt,
 
         static Block fromClip(Vault.Entry source) {
             return new Block(UUID.randomUUID().toString(), source.id(), source.mime(), source.content(),
-                    source.bytes(), source.sensitive(), false, source.format(), source.images());
+                    source.bytes(), source.sensitive(), false, source.format(), source.images(), source.attachmentId());
         }
 
         boolean image() { return mime.startsWith("image/"); }
+
+        boolean media() { return audio() || mime.startsWith("video/"); }
+
+        boolean audio() { return mime.startsWith("audio/"); }
+
+        boolean attachment() { return image() || media(); }
 
         Checklist.Style listStyle() {
             Checklist.Style style = format.listStyle();
@@ -295,17 +313,17 @@ record Draft(String id, String title, List<Block> blocks, long updatedAt,
         }
 
         Block withText(String value, TextFormat kind) {
-            return new Block(id, sourceId, mime, value, bytes, sensitive, expanded, kind, Article.keepImages(value, images));
+            return new Block(id, sourceId, mime, value, bytes, sensitive, expanded, kind, Article.keepImages(value, images), attachmentId);
         }
 
         Block protect() {
-            return new Block(id, sourceId, mime, content, bytes, true, expanded, format, images);
+            return new Block(id, sourceId, mime, content, bytes, true, expanded, format, images, attachmentId);
         }
 
         JSONObject toJson() throws Exception {
             return new JSONObject().put("id", id).put("sourceId", sourceId).put("mime", mime)
                     .put("content", content).put("bytes", bytes).put("sensitive", sensitive)
-                    .put("expanded", expanded).put("format", format.name()).put("images", Vault.ImageRef.write(images));
+                    .put("expanded", expanded).put("format", format.name()).put("images", Vault.ImageRef.write(images)).put("attachmentId", attachmentId);
         }
 
         static Block fromJson(JSONObject json, boolean legacySensitive) throws Exception {
@@ -318,7 +336,8 @@ record Draft(String id, String title, List<Block> blocks, long updatedAt,
             if (mime.equals(PARAGRAPH) && content.trim().isEmpty()) content = json.optString("url", "");
             TextFormat fallback = sourceId.isEmpty() ? TextFormat.PLAIN : TextFormat.LEGACY;
             return new Block(json.getString("id"), sourceId, mime, content, json.getInt("bytes"),
-                    sensitive, json.optBoolean("expanded"), TextFormat.stored(json.optString("format"), fallback), Vault.ImageRef.read(json.optJSONObject("images")));
+                    sensitive, json.optBoolean("expanded"), TextFormat.stored(json.optString("format"), fallback), Vault.ImageRef.read(json.optJSONObject("images")),
+                    json.optString("attachmentId", Vault.supportsImport(mime) ? sourceId : ""));
         }
     }
 }
