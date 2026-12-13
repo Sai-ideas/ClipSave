@@ -41,3 +41,54 @@ jobs:
           name: ClipSave-PR-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ClipSave-PR-instrumentation
+          path: app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          if-no-files-found: error
+
+  pinbao-regression:
+    name: Pinbao Markdown save on Android 10
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: ClipSave-PR-debug
+          path: apks
+      - uses: actions/download-artifact@v7
+        with:
+          name: ClipSave-PR-instrumentation
+          path: apks
+      - name: Install emulator and create test device
+        run: |
+          image='system-images;android-29;default;x86_64'
+          sdkmanager 'platform-tools' 'emulator' "$image"
+          avdmanager create avd --name clipsave-ci --package "$image" <<< no
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+      - name: Run Pinbao Markdown save regression
+        run: |
+          report="$RUNNER_TEMP/clipsave-regression"
+          mkdir -p "$report"
+          "$ANDROID_HOME/emulator/emulator" -avd clipsave-ci -no-window -no-audio \
+            -no-snapshot -no-boot-anim -gpu swiftshader_indirect > "$report/emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'timeout 15s adb logcat -d -t 2000 > "$report/logcat.txt" 2>&1 || true; kill "$emulator_pid" 2>/dev/null || true' EXIT
+          timeout 240s adb wait-for-device
+          timeout 240s bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 2; done'
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          adb install apks/app-debug.apk
+          adb install apks/app-debug-androidTest.apk
+          bash .github/scripts/android-instrumentation.sh "$report/instrumentation.txt"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: ClipSave-Pinbao-regression-logs
+          path: ${{ runner.temp }}/clipsave-regression
+          if-no-files-found: ignore
