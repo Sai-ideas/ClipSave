@@ -67,7 +67,7 @@ jobs:
           echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
-      - name: Run Pinbao save and article image regressions
+      - name: Run Android regressions
         run: |
           report="$RUNNER_TEMP/clipsave-regression"
           mkdir -p "$report"
@@ -94,7 +94,7 @@ jobs:
           adb install apks/app-debug.apk
           adb install apks/app-debug-androidTest.apk
           failed=0
-          for scope in markdown-save article-images; do
+          for scope in markdown-save article-images backup; do
             bash .github/scripts/android-instrumentation.sh "$scope" "$report/$scope.txt" || failed=1
           done
           exit "$failed"
