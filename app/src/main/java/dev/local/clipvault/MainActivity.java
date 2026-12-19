@@ -86,6 +86,7 @@ public final class MainActivity extends Activity {
     private LinearLayout selectionBar;
     private List<ClipBoard.Column> shownColumns = Collections.emptyList();
     private Vault vault;
+    private BackupSettings backups;
     private ClipboardManager clipboard;
     private ClipboardReceipt clipboardReceipt;
     private static ArticleClipboard copiedArticle;
@@ -149,6 +150,7 @@ public final class MainActivity extends Activity {
                     ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0));
         }
         vault = Vault.get(this);
+        backups = new BackupSettings(this, vault);
         workspace = new DraftWorkspace(this, vault);
         localMedia = new LocalMediaCards(this);
         clipboard = getSystemService(ClipboardManager.class);
@@ -169,6 +171,7 @@ public final class MainActivity extends Activity {
         if (root != null) root.post(workspace::loadVisiblePreviews);
         resumePrivateAction();
         workspace.resumeExport();
+        backups.resume();
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {
@@ -176,6 +179,7 @@ public final class MainActivity extends Activity {
         if (focused && workspace != null) {
             resumePrivateAction();
             workspace.resumeExport();
+            backups.resume();
         }
     }
 
@@ -210,6 +214,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        backups.close();
         cancelPrivateAction();
         dismissDialog();
         super.onDestroy();
@@ -231,6 +236,11 @@ public final class MainActivity extends Activity {
         if (privateAction != null && privateAction.credentialRequest() == request) {
             if (result == RESULT_OK) verifyPrivateAction();
             else cancelPrivateAction();
+            return;
+        }
+        if (request == BackupSettings.BACKUP_REQUEST || request == BackupSettings.RESTORE_REQUEST) {
+            backups.result(request == BackupSettings.BACKUP_REQUEST,
+                    result == RESULT_OK && data != null ? data.getData() : null);
             return;
         }
         if (request == DraftWorkspace.EXPORT_REQUEST) {
@@ -1636,7 +1646,8 @@ public final class MainActivity extends Activity {
         String days = retentionDays == 0 ? "永久保留" : retentionDays + " 天";
         show(new AlertDialog.Builder(this).setTitle("隱私設定")
                 .setItems(new String[]{"保留期限 · " + days,
-                        "離開時上鎖 · " + (enabled ? "開啟" : "關閉"), "刪除所有剪輯"}, (d, which) -> {
+                        "離開時上鎖 · " + (enabled ? "開啟" : "關閉"),
+                        "匯出加密備份", "從備份還原", "刪除所有剪輯"}, (d, which) -> {
                     if (which == 0) retention();
                     if (which == 1 && !enabled) requestCredential(ENABLE_LOCK);
                     if (which == 1 && enabled) confirm("關閉離開時上鎖",
@@ -1644,7 +1655,9 @@ public final class MainActivity extends Activity {
                                 preferences.edit().putBoolean("lock", false).apply();
                                 toast("已關閉離開時上鎖。");
                             });
-                    if (which == 2) {
+                    if (which == 2) backups.chooseExport();
+                    if (which == 3) backups.chooseRestore();
+                    if (which == 4) {
                         Set<String> ids = new java.util.LinkedHashSet<>();
                         for (Vault.Entry entry : entries) ids.add(entry.id());
                         deleteClips(ids);
@@ -1885,6 +1898,7 @@ public final class MainActivity extends Activity {
                     done.accept(result);
                     resumePrivateAction();
                     workspace.resumeExport();
+                    backups.resume();
                     if (pendingShare != null && workspace.active()) consumeImport();
                 });
             } catch (Exception error) {
@@ -1896,6 +1910,7 @@ public final class MainActivity extends Activity {
                     if (failure != null) failure.run();
                     resumePrivateAction();
                     workspace.resumeExport();
+                    backups.resume();
                     if (pendingShare != null && workspace.active()) consumeImport();
                 });
             }

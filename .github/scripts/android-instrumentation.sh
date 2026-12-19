@@ -6,6 +6,7 @@ report="${2:?Pass an output path for the instrumentation report}"
 case "$scope" in
   markdown-save) suite='Pinbao Markdown saving' ;;
   article-images) suite='article image round trip' ;;
+  backup) suite='portable backup' ;;
   *) echo "Unknown Pinbao regression scope: $scope" >&2; exit 2 ;;
 esac
 

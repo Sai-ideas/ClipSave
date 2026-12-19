@@ -13,6 +13,7 @@ import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
@@ -936,61 +937,76 @@ final class Vault {
     private void load() throws Exception {
         if (entries != null) return;
         if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("Vault unavailable");
-        ArrayList<Entry> loaded = new ArrayList<>();
-        ArrayList<Draft> loadedDrafts = new ArrayList<>();
-        HashSet<String> loadedReading = new HashSet<>();
-        ClipBoard loadedBoard = ClipBoard.initial();
-        Map<String, TrashMark> loadedTrash = new HashMap<>();
-        int days = 30;
-        boolean sharedAttachments = false;
         byte[] encrypted = null;
         try {
             encrypted = index.readFully();
         } catch (FileNotFoundException error) {
             if (index.getBaseFile().exists()) throw error;
         }
+        Snapshot loaded = new Snapshot(new ArrayList<>(), List.of(), ClipBoard.initial(), Map.of(), Set.of(), 30, true);
         if (encrypted != null) {
             byte[] plain = decrypt(encrypted, INDEX_PURPOSE);
             try {
-                JSONObject state = new JSONObject(new String(plain, StandardCharsets.UTF_8));
-                days = state.getInt("retention");
-                sharedAttachments = state.optBoolean("sharedAttachments");
-                JSONArray data = state.getJSONArray("entries");
-                for (int i = 0; i < data.length(); i++) loaded.add(Entry.fromJson(data.getJSONObject(i)));
-                loadedBoard = ClipBoard.fromJson(state.optJSONObject("clipBoard"));
-                JSONObject trashData = state.optJSONObject("trash");
-                if (trashData != null) {
-                    var ids = trashData.keys();
-                    while (ids.hasNext()) {
-                        String id = ids.next();
-                        JSONObject mark = trashData.getJSONObject(id);
-                        loadedTrash.put(id, new TrashMark(mark.getString("column"), mark.getLong("removedAt")));
-                    }
-                }
-                JSONArray readingData = state.optJSONArray("reading");
-                if (readingData != null) {
-                    for (int i = 0; i < readingData.length(); i++) {
-                        loadedReading.add(readingData.getString(i));
-                    }
-                }
-                JSONArray draftData = state.optJSONArray("drafts");
-                if (draftData != null) {
-                    for (int i = 0; i < draftData.length(); i++) {
-                        loadedDrafts.add(Draft.fromJson(draftData.getJSONObject(i)));
-                    }
-                }
+                loaded = decodeSnapshot(plain);
             } finally {
                 Arrays.fill(plain, (byte) 0);
             }
         }
-        entries = loaded;
-        drafts = loadedDrafts;
-        reading = loadedReading;
-        board = loadedBoard.withEntries(loaded);
-        trash = loadedTrash;
-        retention = days;
-        if (encrypted != null && !sharedAttachments) consolidateAttachments();
+        entries = loaded.entries();
+        drafts = loaded.drafts();
+        reading = loaded.reading();
+        board = loaded.board().withEntries(entries);
+        trash = loaded.trash();
+        retention = loaded.days();
+        if (!loaded.sharedAttachments()) consolidateAttachments();
         else removeOrphanFiles();
+    }
+
+    private record Snapshot(ArrayList<Entry> entries, List<Draft> drafts, ClipBoard board,
+                            Map<String, TrashMark> trash, Set<String> reading, int days, boolean sharedAttachments) {}
+
+    private static Snapshot decodeSnapshot(byte[] plain) throws Exception {
+        JSONObject state = new JSONObject(new String(plain, StandardCharsets.UTF_8));
+        ArrayList<Entry> entries = new ArrayList<>();
+        JSONArray data = state.getJSONArray("entries");
+        for (int i = 0; i < data.length(); i++) entries.add(Entry.fromJson(data.getJSONObject(i)));
+        Map<String, TrashMark> trash = new HashMap<>();
+        JSONObject trashData = state.optJSONObject("trash");
+        if (trashData != null) {
+            var ids = trashData.keys();
+            while (ids.hasNext()) {
+                String id = ids.next();
+                JSONObject mark = trashData.getJSONObject(id);
+                trash.put(id, new TrashMark(mark.getString("column"), mark.getLong("removedAt")));
+            }
+        }
+        Set<String> reading = new HashSet<>();
+        JSONArray readingData = state.optJSONArray("reading");
+        if (readingData != null) {
+            for (int i = 0; i < readingData.length(); i++) reading.add(readingData.getString(i));
+        }
+        List<Draft> drafts = new ArrayList<>();
+        JSONArray draftData = state.optJSONArray("drafts");
+        if (draftData != null) {
+            for (int i = 0; i < draftData.length(); i++) drafts.add(Draft.fromJson(draftData.getJSONObject(i)));
+        }
+        return new Snapshot(entries, drafts, ClipBoard.fromJson(state.optJSONObject("clipBoard")), trash, reading,
+                state.getInt("retention"), state.optBoolean("sharedAttachments"));
+    }
+
+    private static byte[] encodeSnapshot(Snapshot snapshot) throws Exception {
+        JSONArray entries = new JSONArray();
+        for (Entry entry : snapshot.entries()) entries.put(entry.toJson());
+        JSONArray drafts = new JSONArray();
+        for (Draft draft : snapshot.drafts()) drafts.put(draft.toJson());
+        JSONObject trash = new JSONObject();
+        for (var entry : snapshot.trash().entrySet()) {
+            TrashMark mark = entry.getValue();
+            trash.put(entry.getKey(), new JSONObject().put("column", mark.column()).put("removedAt", mark.removedAt()));
+        }
+        return new JSONObject().put("entries", entries).put("retention", snapshot.days()).put("drafts", drafts)
+                .put("reading", new JSONArray(snapshot.reading())).put("clipBoard", snapshot.board().toJson())
+                .put("trash", trash).put("sharedAttachments", true).toString().getBytes(StandardCharsets.UTF_8);
     }
 
     private void consolidateAttachments() throws Exception {
@@ -1103,48 +1119,192 @@ final class Vault {
 
     private void commit(ArrayList<Entry> next, int days, List<Draft> nextDrafts, ClipBoard nextBoard,
                         Map<String, TrashMark> nextTrash) throws Exception {
-        ClipBoard savedBoard = nextBoard.withEntries(next);
+        saveSnapshot(new Snapshot(next, nextDrafts, nextBoard, nextTrash, reading, days, true));
+    }
+
+    private void saveSnapshot(Snapshot next) throws Exception {
+        ClipBoard savedBoard = next.board().withEntries(next.entries());
         Map<String, TrashMark> keptTrash = new HashMap<>();
-        JSONObject trashData = new JSONObject();
-        JSONArray data = new JSONArray();
-        JSONArray readingData = new JSONArray();
-        HashSet<String> keptReading = new HashSet<>();
-        HashSet<String> sensitiveIds = new HashSet<>();
-        for (Entry entry : next) {
-            data.put(entry.toJson());
-            TrashMark mark = nextTrash.get(entry.id());
-            if (mark != null) {
-                keptTrash.put(entry.id(), mark);
-                trashData.put(entry.id(), new JSONObject().put("column", mark.column()).put("removedAt", mark.removedAt()));
-            }
+        Set<String> keptReading = new HashSet<>();
+        Set<String> sensitiveIds = new HashSet<>();
+        for (Entry entry : next.entries()) {
+            TrashMark mark = next.trash().get(entry.id());
+            if (mark != null) keptTrash.put(entry.id(), mark);
             if (entry.sensitive()) sensitiveIds.add(entry.id());
-            if (reading.contains(entry.id())) {
-                keptReading.add(entry.id());
-                readingData.put(entry.id());
-            }
+            if (next.reading().contains(entry.id())) keptReading.add(entry.id());
         }
-        JSONArray draftData = new JSONArray();
-        ArrayList<Draft> protectedDrafts = new ArrayList<>(nextDrafts.size());
-        for (Draft draft : nextDrafts) {
-            Draft saved = draft.protectSources(sensitiveIds);
-            protectedDrafts.add(saved);
-            draftData.put(saved.toJson());
-        }
-        byte[] plain = new JSONObject().put("entries", data).put("retention", days).put("drafts", draftData).put("reading", readingData)
-                .put("clipBoard", savedBoard.toJson()).put("trash", trashData).put("sharedAttachments", true)
-                .toString().getBytes(StandardCharsets.UTF_8);
+        List<Draft> protectedDrafts = new ArrayList<>(next.drafts().size());
+        for (Draft draft : next.drafts()) protectedDrafts.add(draft.protectSources(sensitiveIds));
+        byte[] plain = encodeSnapshot(new Snapshot(next.entries(), protectedDrafts, savedBoard, keptTrash, keptReading,
+                next.days(), true));
         try {
             write(index, encrypt(plain, INDEX_PURPOSE));
         } finally {
             Arrays.fill(plain, (byte) 0);
         }
-        entries = next;
+        entries = next.entries();
         drafts = protectedDrafts;
         reading = keptReading;
-        retention = days;
+        retention = next.days();
         board = savedBoard;
         trash = keptTrash;
         removeOrphanFiles();
+    }
+
+    synchronized boolean backupHasPrivateContent() throws Exception {
+        load();
+        return entries.stream().anyMatch(Entry::sensitive) || drafts.stream().anyMatch(Draft::sensitive);
+    }
+
+    synchronized void requireEmptyRestoreTarget() throws Exception {
+        load();
+        if (!entries.isEmpty() || !drafts.isEmpty() || !board.equals(ClipBoard.initial())) {
+            throw new Limit("請在沒有剪輯、垃圾桶項目、拼報或自訂欄位的裝置上還原。");
+        }
+    }
+
+    synchronized void exportBackup(OutputStream output, char[] password, boolean verified,
+                                   PortableBackup.Transfer transfer) throws Exception {
+        load();
+        if (!verified && backupHasPrivateContent()) throw new Limit("資料含私密內容，請重新驗證後再匯出。");
+        PortableBackup.Writer writer = new PortableBackup.Writer(output, password, transfer);
+        Snapshot current = new Snapshot(entries, drafts, board, trash, reading, retention, true);
+        byte[] plain = encodeSnapshot(current);
+        try {
+            writer.index(plain);
+        } finally {
+            Arrays.fill(plain, (byte) 0);
+        }
+        for (var item : backupAttachments(current).entrySet()) {
+            String id = item.getKey();
+            StoredAttachment attachment = item.getValue();
+            if (attachment.media()) {
+                try (var media = openMedia(id, attachment.bytes())) {
+                    byte[] buffer = new byte[PortableBackup.CHUNK];
+                    try {
+                        for (int position = 0; position < attachment.bytes(); position += buffer.length) {
+                            int count = Math.min(buffer.length, attachment.bytes() - position);
+                            if (media.readAt(position, buffer, 0, count) != count) throw new IOException("Incomplete media");
+                            writer.frame(buffer, 0, count);
+                        }
+                    } finally {
+                        Arrays.fill(buffer, (byte) 0);
+                    }
+                }
+            } else {
+                byte[] data = readAttachmentFile(id);
+                try {
+                    if (data.length != attachment.bytes()) throw new IOException("Incomplete attachment");
+                    writer.bytes(data);
+                } finally {
+                    Arrays.fill(data, (byte) 0);
+                }
+            }
+        }
+        writer.finish();
+    }
+
+    synchronized void restoreBackup(InputStream input, char[] password, PortableBackup.Transfer transfer) throws Exception {
+        requireEmptyRestoreTarget();
+        List<String> staged = new ArrayList<>();
+        boolean committed = false;
+        try {
+            PortableBackup.Reader reader = new PortableBackup.Reader(input, password, transfer);
+            byte[] plain = reader.index();
+            Snapshot restored;
+            try {
+                restored = decodeSnapshot(plain);
+            } finally {
+                Arrays.fill(plain, (byte) 0);
+            }
+            validateBackupSnapshot(restored);
+            for (var item : backupAttachments(restored).entrySet()) {
+                String id = item.getKey();
+                StoredAttachment attachment = item.getValue();
+                staged.add(id);
+                if (attachment.media()) {
+                    try (InputStream media = reader.attachment(attachment.bytes())) {
+                        int length = EncryptedMedia.write(file(id), media, key(), id, attachment.bytes());
+                        if (length != attachment.bytes()) throw new IOException("Incomplete media");
+                    }
+                } else {
+                    byte[] data = reader.bytes(attachment.bytes());
+                    try {
+                        write(new AtomicFile(file(id)), encrypt(data, id));
+                    } finally {
+                        Arrays.fill(data, (byte) 0);
+                    }
+                }
+            }
+            reader.finish();
+            saveSnapshot(restored);
+            committed = true;
+        } catch (Limit error) {
+            throw error;
+        } catch (Exception error) {
+            throw new Limit("無法還原。請確認備份密碼、檔案是否完整，以及裝置剩餘空間。");
+        } finally {
+            if (!committed) {
+                for (String id : staged) new AtomicFile(file(id)).delete();
+            }
+        }
+    }
+
+    private static void validateBackupSnapshot(Snapshot state) throws IOException {
+        Set<String> clipIds = new HashSet<>();
+        for (Entry entry : state.entries()) {
+            if (!clipIds.add(entry.id()) || (entry.attachment()
+                    && !entry.mime().equals("application/pdf") && !supportsImport(entry.mime()))) {
+                throw new IOException("Invalid backup clip");
+            }
+        }
+        Set<String> draftIds = new HashSet<>();
+        long draftText = 0;
+        for (Draft draft : state.drafts()) {
+            if (!draftIds.add(draft.id()) || draft.blocks().size() > Draft.MAX_BLOCKS) {
+                throw new IOException("Invalid backup draft");
+            }
+            for (Draft.Block block : draft.blocks()) draftText += block.content().length();
+        }
+        if (!state.sharedAttachments() || !clipIds.containsAll(state.trash().keySet())
+                || !clipIds.containsAll(state.reading()) || state.trash().size() > MAX_TRASH_ENTRIES
+                || clipIds.size() - state.trash().size() > MAX_ENTRIES || draftIds.size() > MAX_DRAFTS
+                || draftText > MAX_DRAFT_TEXT
+                || (state.days() != 0 && state.days() != 7 && state.days() != 30 && state.days() != 90)) {
+            throw new IOException("Invalid backup index");
+        }
+    }
+
+    private static Map<String, StoredAttachment> backupAttachments(Snapshot snapshot) throws IOException {
+        // Sorted identifiers make the payload order independent of JSON map ordering.
+        Map<String, StoredAttachment> files = new java.util.TreeMap<>();
+        for (Entry entry : snapshot.entries()) {
+            if (entry.attachment()) addBackupAttachment(files, entry.attachmentId(), entry.bytes(), entry.media());
+            for (ImageRef image : entry.images().values()) addBackupAttachment(files, image.id(), image.bytes(), false);
+        }
+        for (Draft draft : snapshot.drafts()) {
+            for (Draft.Block block : draft.blocks()) {
+                if (block.attachment()) addBackupAttachment(files, block.attachmentId(), block.bytes(), block.media());
+                for (ImageRef image : block.images().values()) addBackupAttachment(files, image.id(), image.bytes(), false);
+            }
+        }
+        long mediaTotal = 0;
+        long otherTotal = 0;
+        for (StoredAttachment attachment : files.values()) {
+            if (attachment.media()) mediaTotal += attachment.bytes();
+            else otherTotal += attachment.bytes();
+        }
+        if (mediaTotal > MAX_AV_TOTAL || otherTotal > MAX_IMAGE_TOTAL) throw new IOException("Backup attachments exceed limits");
+        return files;
+    }
+
+    private static void addBackupAttachment(Map<String, StoredAttachment> files, String id, int bytes, boolean media)
+            throws IOException {
+        if (!UUID.fromString(id).toString().equals(id) || bytes <= 0
+                || bytes > (media ? MAX_AV_ATTACHMENT : MAX_ATTACHMENT)) throw new IOException("Invalid backup attachment");
+        StoredAttachment attachment = new StoredAttachment(bytes, media);
+        StoredAttachment previous = files.putIfAbsent(id, attachment);
+        if (previous != null && !previous.equals(attachment)) throw new IOException("Conflicting backup attachment");
     }
 
     private record StoredAttachment(int bytes, boolean media) {}

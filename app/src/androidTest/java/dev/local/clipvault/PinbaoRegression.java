@@ -47,6 +47,7 @@ public final class PinbaoRegression extends Instrumentation {
     private boolean attachmentLimitOnly;
     private boolean webExportOnly;
     private boolean markdownSaveOnly;
+    private boolean backupOnly;
     private String reportTrashTimings = "";
 
     @Override public void onCreate(Bundle arguments) {
@@ -62,6 +63,7 @@ public final class PinbaoRegression extends Instrumentation {
         attachmentLimitOnly = arguments != null && "attachment-limit".equals(arguments.getString("scope"));
         webExportOnly = arguments != null && "web-export".equals(arguments.getString("scope"));
         markdownSaveOnly = arguments != null && "markdown-save".equals(arguments.getString("scope"));
+        backupOnly = arguments != null && "backup".equals(arguments.getString("scope"));
         start();
     }
 
@@ -69,7 +71,10 @@ public final class PinbaoRegression extends Instrumentation {
         Bundle report = new Bundle();
         try {
             Vault vault = Vault.get(getTargetContext());
-            if (markdownSaveOnly) {
+            if (backupOnly) {
+                portableBackup();
+                backupPicker(vault, UUID.randomUUID().toString());
+            } else if (markdownSaveOnly) {
                 markdownSave(vault, UUID.randomUUID().toString());
             } else if (webExportOnly) {
                 webExport(vault, UUID.randomUUID().toString());
@@ -102,7 +107,7 @@ public final class PinbaoRegression extends Instrumentation {
             }
             var config = getTargetContext().getResources().getConfiguration();
             int dpi = getTargetContext().getResources().getDisplayMetrics().densityDpi;
-            String suite = markdownSaveOnly ? "Pinbao Markdown saving" : webExportOnly ? "offline web ZIP" : attachmentLimitOnly ? "100 MiB attachment limit" : attachmentsOnly ? "local attachments" : interfaceOnly ? "card interface" : managementOnly ? "card management" : articleImagesOnly ? "article image round trip" : markdownMediaOnly ? "Markdown media"
+            String suite = backupOnly ? "portable backup" : markdownSaveOnly ? "Pinbao Markdown saving" : webExportOnly ? "offline web ZIP" : attachmentLimitOnly ? "100 MiB attachment limit" : attachmentsOnly ? "local attachments" : interfaceOnly ? "card interface" : managementOnly ? "card management" : articleImagesOnly ? "article image round trip" : markdownMediaOnly ? "Markdown media"
                     : cardsOnly ? "shared cards" : linksOnly ? "URL and video preview"
                     : (contentOnly ? "" : "Pinbao, ") + "content editing, previews, and shared cards";
             report.putString("stream", "PASS " + suite + " at " + config.screenWidthDp
@@ -111,6 +116,231 @@ public final class PinbaoRegression extends Instrumentation {
         } catch (Throwable error) {
             report.putString("stream", android.util.Log.getStackTraceString(error));
             finish(Activity.RESULT_CANCELED, report);
+        }
+    }
+
+    private void portableBackup() throws Exception {
+        var directory = java.nio.file.Files.createTempDirectory(getTargetContext().getCacheDir().toPath(), "backup-");
+        char[] password = "test vault backup passphrase".toCharArray();
+        char[] wrong = "test wrong backup passphrase".toCharArray();
+        try {
+            var originalFolder = java.nio.file.Files.createDirectory(directory.resolve("original"));
+            var destinationFolder = java.nio.file.Files.createDirectory(directory.resolve("destination"));
+            Vault original = isolatedBackupVault(originalFolder);
+            Vault destination = isolatedBackupVault(destinationFolder);
+            // Give the source a different local key from the destination.
+            var keyField = Vault.class.getDeclaredField("key");
+            keyField.setAccessible(true);
+            var keyGenerator = javax.crypto.KeyGenerator.getInstance("AES");
+            keyGenerator.init(256);
+            keyField.set(original, keyGenerator.generateKey());
+
+            ClipBoard board = original.board();
+            ClipBoard configured = board.add("待整理");
+            original.updateBoard(board, configured);
+            Vault.Entry privateNote = original.addText("私密備份測試", "https://example.com/", TextFormat.MARKDOWN_CARD, true, "私密標題");
+            original.updateDetails(privateNote.id(), "驗收", "私密標題");
+            original.setPinned(privateNote.id(), true);
+            original.moveClip(privateNote.id(), board.first().id(), configured.columns().get(1).id());
+            byte[] pdf;
+            var document = new android.graphics.pdf.PdfDocument();
+            try {
+                var page = document.startPage(new android.graphics.pdf.PdfDocument.PageInfo.Builder(20, 20, 1).create());
+                document.finishPage(page);
+                var bytes = new java.io.ByteArrayOutputStream();
+                document.writeTo(bytes);
+                pdf = bytes.toByteArray();
+            } finally {
+                document.close();
+            }
+            String pdfId = UUID.randomUUID().toString();
+            var encrypt = Vault.class.getDeclaredMethod("encrypt", byte[].class, String.class);
+            encrypt.setAccessible(true);
+            java.nio.file.Files.write(originalFolder.resolve("vault").resolve(pdfId + ".blob"),
+                    (byte[]) encrypt.invoke(original, pdf, pdfId));
+            var rows = new ArrayList<>(original.list());
+            rows.add(new Vault.Entry(pdfId, "application/pdf", "舊附件.pdf", System.currentTimeMillis(), pdf.length,
+                    false, false, false, "", "", "", TextFormat.PLAIN));
+            var commit = Vault.class.getDeclaredMethod("commit", ArrayList.class, int.class);
+            commit.setAccessible(true);
+            commit.invoke(original, rows, original.retentionDays());
+            Vault.Entry removed = original.addText("在垃圾桶", false, "");
+            original.trashClips(Set.of(removed.id()), false);
+
+            int mediaSize = 27 * 1024 * 1024;
+            Vault.Entry audio;
+            try (var stream = silentWave(mediaSize)) {
+                audio = original.saveMedia("audio/wav", "測試.wav", stream, false, "", null, false).entry();
+            }
+            byte[] image = {1, 2, 3, 4};
+            Vault.Entry picture = original.addAttachment("image/png", "共有.png", image, false, "");
+            var inline = new Vault.ImageRef(picture.attachmentId(), picture.bytes());
+            var copied = new Article.Copied("![同一張圖片](images/image.png)", java.util.Map.of("images/image.png", inline));
+            Vault.Entry markdown = original.saveCopiedArticle(copied, false, "", null, false).entry();
+            Draft first = original.createDraft("含私密內容的拼報");
+            Draft article = original.addDraftClips(first.id(), List.of(privateNote.id(), picture.id(), audio.id(), audio.id(), markdown.id()), false);
+            original.updateDraft(article, article.group(Set.of(article.blocks().get(0).id(),
+                    article.blocks().get(1).id()), "串聯", 1));
+            Draft other = original.createDraft("共用附件的拼報");
+            original.addDraftClips(other.id(), List.of(audio.id(), picture.id()), false);
+
+            try {
+                original.exportBackup(new java.io.ByteArrayOutputStream(), password, false, new PortableBackup.Transfer());
+                throw new AssertionError("Unverified export must not include private data");
+            } catch (Vault.Limit expected) {
+                check(expected.getMessage().contains("驗證"), "private archive needs verification");
+            }
+            var backup = directory.resolve("data.clipsave");
+            try (var output = java.nio.file.Files.newOutputStream(backup)) {
+                original.exportBackup(output, password, true, new PortableBackup.Transfer());
+            }
+            long size = java.nio.file.Files.size(backup);
+            check(size > mediaSize && size < mediaSize * 2L, "27 MiB media is written once despite three Pinbao references");
+
+            expectBackupFailure(destination, backup, wrong, new PortableBackup.Transfer());
+            var interrupted = new PortableBackup.Transfer();
+            try (var stream = new java.io.FilterInputStream(java.nio.file.Files.newInputStream(backup)) {
+                private int received;
+                @Override public int read(byte[] data, int offset, int count) throws java.io.IOException {
+                    int read = super.read(data, offset, count);
+                    if (read > 0 && (received += read) > 1024 * 1024) interrupted.cancel();
+                    return read;
+                }
+            }) {
+                try {
+                    destination.restoreBackup(stream, password, interrupted);
+                    throw new AssertionError("Mid-transfer cancellation must be reported");
+                } catch (Vault.Limit expected) {
+                    check(expected.getMessage().contains("取消"), "restore remains cancellable while streaming");
+                }
+            }
+            var truncated = directory.resolve("truncated.clipsave");
+            try (var source = java.nio.file.Files.newInputStream(backup);
+                 var output = java.nio.file.Files.newOutputStream(truncated)) {
+                byte[] buffer = new byte[64 * 1024];
+                long remaining = size - 1;
+                while (remaining > 0) {
+                    int read = source.read(buffer, 0, (int) Math.min(remaining, buffer.length));
+                    if (read < 0) throw new java.io.EOFException();
+                    output.write(buffer, 0, read);
+                    remaining -= read;
+                }
+            }
+            expectBackupFailure(destination, truncated, password, new PortableBackup.Transfer());
+            destination.requireEmptyRestoreTarget();
+            try (var files = java.nio.file.Files.list(destinationFolder.resolve("vault"))) {
+                check(files.findAny().isEmpty(), "failed and cancelled restores leave no committed index or orphan file");
+            }
+
+            try (var input = java.nio.file.Files.newInputStream(backup)) {
+                destination.restoreBackup(input, password, new PortableBackup.Transfer());
+            }
+            Vault reopened = isolatedBackupVault(destinationFolder);
+            check(reopened.list().equals(original.list()) && reopened.board().equals(original.board())
+                    && reopened.trashed().equals(original.trashed()), "clips, columns, privacy, and trash restore after reopening");
+            check(reopened.drafts().equals(original.drafts()) && reopened.draft(first.id()).sensitive(),
+                    "ordered Pinbao blocks, groups, and privacy survive restore");
+            check(Arrays.equals(reopened.attachmentData(picture.id()), image)
+                    && Arrays.equals(reopened.inlineImage(reopened.entry(markdown.id()).images().get("images/image.png")), image),
+                    "the same image remains readable as an attachment and inside Markdown");
+            check(Arrays.equals(reopened.attachmentData(pdfId), pdf), "legacy PDF bytes remain readable");
+            try (var reader = reopened.mediaReader(audio.id())) {
+                byte[] tail = new byte[8];
+                check(reader.getSize() == mediaSize && reader.readAt(mediaSize - tail.length, tail, 0, tail.length) == tail.length,
+                        "the destination can seek to the end of locally encrypted media");
+            }
+            try (var files = java.nio.file.Files.list(destinationFolder.resolve("vault"))) {
+                check(files.filter(file -> file.toString().endsWith(".blob")).count() == 3,
+                        "restored media, image, and PDF each occupy a single vault file");
+            }
+            expectBackupFailure(reopened, backup, password, new PortableBackup.Transfer());
+            check(reopened.list().equals(original.list()), "restore into an occupied vault leaves the data unchanged");
+        } finally {
+            Arrays.fill(password, '\0');
+            Arrays.fill(wrong, '\0');
+            try (var files = java.nio.file.Files.walk(directory)) {
+                for (var path : files.sorted(java.util.Comparator.reverseOrder()).toArray(java.nio.file.Path[]::new)) {
+                    java.nio.file.Files.delete(path);
+                }
+            }
+        }
+    }
+
+    private Vault isolatedBackupVault(java.nio.file.Path directory) throws Exception {
+        var context = new android.content.ContextWrapper(getTargetContext()) {
+            @Override public java.io.File getNoBackupFilesDir() { return directory.toFile(); }
+        };
+        var constructor = Vault.class.getDeclaredConstructor(android.content.Context.class);
+        constructor.setAccessible(true);
+        return constructor.newInstance(context);
+    }
+
+    private static void expectBackupFailure(Vault vault, java.nio.file.Path file, char[] password,
+                                            PortableBackup.Transfer transfer) throws Exception {
+        try (var input = java.nio.file.Files.newInputStream(file)) {
+            vault.restoreBackup(input, password, transfer);
+            throw new AssertionError("Invalid or disallowed backup must fail");
+        } catch (Vault.Limit expected) {
+            // The caller verifies the original vault and staging directory are intact.
+        }
+    }
+
+    private void backupPicker(Vault vault, String marker) throws Exception {
+        var resolver = getTargetContext().getContentResolver();
+        var values = new android.content.ContentValues();
+        values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "backup-" + marker + ".clipsave");
+        values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream");
+        var destination = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+        check(destination != null, "backup document destination");
+        Vault.Entry clip = vault.addText("備份選檔 " + marker, false, "");
+        MainActivity ui = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        try {
+            await(() -> onMain(() -> ui.canAct() && action(ui, "剪輯更多") != null), "backup settings fixture ready");
+            onMain(() -> action(ui, "剪輯更多").performClick());
+            onMain(() -> choose(dialog(ui).getListView(), "隱私設定"));
+            onMain(() -> choose(dialog(ui).getListView(), "匯出加密備份"));
+            await(() -> onMain(() -> named(dialogRoot(ui), "匯出加密備份") != null), "backup confirmation shown");
+            var filter = new android.content.IntentFilter(Intent.ACTION_CREATE_DOCUMENT);
+            filter.addDataType("application/octet-stream");
+            filter.addCategory(Intent.CATEGORY_OPENABLE);
+            ActivityMonitor monitor = addMonitor(filter, new ActivityResult(Activity.RESULT_OK, new Intent().setData(destination)), true);
+            try {
+                onMain(() -> dialog(ui).getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+                await(() -> onMain(() -> dialog(ui) != null && named(dialogRoot(ui), "設定備份密碼") != null),
+                        "password is entered after the document picker returns");
+                runOnMainSync(() -> {
+                    var alert = dialog(ui);
+                    var fields = (ViewGroup) editInput(ui).getParent();
+                    ((EditText) fields.getChildAt(0)).setText("test backup picker password");
+                    ((EditText) fields.getChildAt(1)).setText("different backup password");
+                    alert.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+                    check(dialog(ui) == alert, "mismatched confirmation cannot export");
+                    ((EditText) fields.getChildAt(1)).setText("test backup picker password");
+                    alert.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+                });
+                await(() -> onMain(() -> ui.canAct() && dialog(ui) == null), "export worker completes");
+                var directory = java.nio.file.Files.createTempDirectory(getTargetContext().getCacheDir().toPath(), "backup-picker-");
+                char[] password = "test backup picker password".toCharArray();
+                try (var input = resolver.openInputStream(destination)) {
+                    Vault restored = isolatedBackupVault(directory);
+                    restored.restoreBackup(input, password, new PortableBackup.Transfer());
+                    check(restored.entry(clip.id()).equals(clip), "the picker export can be restored with its password");
+                } finally {
+                    Arrays.fill(password, '\0');
+                    try (var files = java.nio.file.Files.walk(directory)) {
+                        for (var path : files.sorted(java.util.Comparator.reverseOrder()).toArray(java.nio.file.Path[]::new)) {
+                            java.nio.file.Files.delete(path);
+                        }
+                    }
+                }
+            } finally {
+                removeMonitor(monitor);
+            }
+        } finally {
+            runOnMainSync(ui::finish);
+            vault.delete(clip.id());
+            resolver.delete(destination, null, null);
         }
     }
 
