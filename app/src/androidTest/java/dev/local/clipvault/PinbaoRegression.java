@@ -178,7 +178,7 @@ public final class PinbaoRegression extends Instrumentation {
             var copied = new Article.Copied("![同一張圖片](images/image.png)", java.util.Map.of("images/image.png", inline));
             Vault.Entry markdown = original.saveCopiedArticle(copied, false, "", null, false).entry();
             Draft first = original.createDraft("含私密內容的拼報");
-            Draft article = original.addDraftClips(first.id(), List.of(privateNote.id(), picture.id(), audio.id(), audio.id(), markdown.id()), false);
+            Draft article = original.addDraftClips(first.id(), List.of(privateNote.id(), picture.id(), audio.id(), audio.id(), markdown.id()), true);
             original.updateDraft(article, article.group(Set.of(article.blocks().get(0).id(),
                     article.blocks().get(1).id()), "串聯", 1));
             Draft other = original.createDraft("共用附件的拼報");
@@ -300,7 +300,8 @@ public final class PinbaoRegression extends Instrumentation {
             onMain(() -> action(ui, "剪輯更多").performClick());
             onMain(() -> choose(dialog(ui).getListView(), "隱私設定"));
             onMain(() -> choose(dialog(ui).getListView(), "匯出加密備份"));
-            await(() -> onMain(() -> named(dialogRoot(ui), "匯出加密備份") != null), "backup confirmation shown");
+            await(() -> onMain(() -> dialog(ui) != null && named(dialogRoot(ui), "匯出加密備份") != null),
+                    "backup confirmation shown");
             var filter = new android.content.IntentFilter(Intent.ACTION_CREATE_DOCUMENT);
             filter.addDataType("application/octet-stream");
             filter.addCategory(Intent.CATEGORY_OPENABLE);
